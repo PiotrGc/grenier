@@ -2,6 +2,9 @@
 //! Utilisé par : `main.rs` (la ligne de commande) et les tests.
 
 pub mod decoupe;
+pub mod depot;
+pub mod disque;
+pub mod erreur;
 
 #[cfg(test)]
 mod essai;

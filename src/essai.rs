@@ -1,5 +1,7 @@
-//! Outils des tests seulement (jamais dans le binaire) : du hasard qu'on peut rejouer.
+//! Outils des tests seulement (jamais dans le binaire) : du hasard qu'on peut rejouer, des dossiers temporaires.
 //! Utilisé par : les tests des autres modules.
+
+use std::path::PathBuf;
 
 /// Un générateur SplitMix64 : la même graine redonne toujours la même suite. Un test qui échoue avec la
 /// graine 7 échouera donc encore avec la graine 7. Ne vaut RIEN pour la cryptographie.
@@ -29,4 +31,32 @@ impl Hasard {
         v.truncate(n);
         v
     }
+}
+
+/// Un dossier temporaire propre à un test, effacé à la fin même si le test échoue.
+pub struct Dossier(pub PathBuf);
+
+impl Dossier {
+    pub fn nouveau() -> Dossier {
+        let nom: u128 = u128::from_le_bytes(crate::disque::hasard().unwrap());
+        let chemin = std::env::temp_dir().join(format!("grenier-essai-{nom:032x}"));
+        std::fs::create_dir(&chemin).unwrap();
+        Dossier(chemin)
+    }
+
+    pub fn chemin(&self, nom: &str) -> PathBuf {
+        self.0.join(nom)
+    }
+}
+
+impl Drop for Dossier {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Crée un tube nommé (FIFO) : l'ouvrir en lecture attend un écrivain, qui ne viendra jamais.
+pub fn tube(chemin: &std::path::Path) {
+    let r = std::process::Command::new("mkfifo").arg(chemin).status();
+    assert!(r.unwrap().success());
 }

@@ -1,6 +1,6 @@
 [package]
 name = "grenier"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # 1.100 : la version de l'image des outils (outils.Dockerfile). Rien de plus ancien n'est testé.
 rust-version = "1.100"
@@ -10,6 +10,10 @@ publish = false
 [dependencies]
 # Empreintes BLAKE2b (RFC 7693), avec clé. RustCrypto, même version que celle déjà utilisée par Argon2 dans `coffre`.
 blake2 = "0.11.0"
+# Le hasard du système (l'appel `getrandom` du noyau Linux). RustCrypto s'en sert déjà.
+getrandom = "0.4.4"
+# Constantes et appels système sans équivalent dans std : ouvrir sans suivre un lien (`O_NOFOLLOW`).
+libc = "0.2.191"
 
 # BLAKE2 optimisé même dans le build de développement : sinon les tests, qui passent des Mio dedans, traînent.
 [profile.dev.package.blake2]

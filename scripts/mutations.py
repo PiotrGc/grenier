@@ -36,6 +36,20 @@ MUTATIONS = [
     ("src/decoupe.rs", "return Some(Err(e));", "let _ = e;", "une_erreur_de_lecture_est_rendue"),
     ("src/decoupe.rs", "unwrap_or(self.tampon.len())", "unwrap_or(self.tampon.len().min(TAILLE_MIN))", "recoller, la_decoupe_est_figee"),
     ("src/decoupe.rs", "(TAILLE_MAX - self.tampon.len()) as u64", "(TAILLE_MAX - self.tampon.len()).min(5000) as u64", "les_bornes_sont_respectees"),
+    # disque.rs (V0.1)
+    ("src/disque.rs", "synchroniser(&fichier, chemin)?;", "let _ = &fichier;", "le_contenu_est_synchronise_avant_le_changement_de_nom"),
+    ("src/disque.rs", "let _ = fs::remove_file(&temporaire);", "let _ = &temporaire;", "un_echec_ne_laisse_pas_de_temporaire"),
+    ("src/disque.rs", ".mode(0o600)", ".mode(0o644)", "deposer_remplace_en_600"),
+    ("src/disque.rs", "libc::O_NOFOLLOW | libc::O_NONBLOCK", "libc::O_NONBLOCK", "lire_refuse_lien"),
+    ("src/disque.rs", "if !fichier.metadata()?.is_file() {", "if false {", "lire_refuse_tube"),
+    ("src/disque.rs", ".take(borne + 1)", ".take(borne)", "lire_refuse_fichier_trop_grand"),
+    # depot.rs (V0.1)
+    ("src/depot.rs", "if empreinte(&octets) != *id {", "if false {", "chaque_octet_abime_est_detecte_puis_repare"),
+    ("src/depot.rs", "Err(Erreur::Abime { .. }) => Rangement::Repare,", "Err(Erreur::Abime { .. }) => Rangement::DejaLa,", "chaque_octet_abime_est_detecte_puis_repare"),
+    ("src/depot.rs", "if suite != Rangement::DejaLa {", "if true {", "un_bloc_range_deux_fois_ne_prend_qu_une_place"),
+    ("src/depot.rs", "self.a_synchroniser.insert(id.0[0]);", "if suite == Rangement::Nouveau { self.a_synchroniser.insert(id.0[0]); }", "synchroniser_couvre_aussi_les_blocs_deja_la"),
+    ("src/depot.rs", "disque::synchroniser_dossier(&dossier)?;", "let _ = &dossier;", "synchroniser_couvre_aussi_les_blocs_deja_la"),
+    ("src/depot.rs", "if bloc.len() > TAILLE_MAX {", "if false {", "un_bloc_trop_grand_est_refuse"),
 ]
 
 # Invalide exprès (parenthèse manquante) : doit sortir « NE COMPILE PAS ».

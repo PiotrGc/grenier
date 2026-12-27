@@ -1,0 +1,313 @@
+//! Le dépôt : un dossier où chaque bloc est rangé sous son empreinte, une seule fois (V0.1).
+//! Utilisé par : la sauvegarde.
+//! En V0.1, les blocs sont encore EN CLAIR. Le chiffrement arrive en V0.2.
+//!
+//! Disposition :
+//!   blocs/ab/ab34…   un fichier par bloc ; `ab` : les deux premiers caractères de son empreinte
+//!   tmp/             les écritures en cours ; un reste de coupure y est sans danger
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+use blake2::{Blake2b256, Digest};
+
+use crate::decoupe::TAILLE_MAX;
+use crate::disque;
+use crate::erreur::Erreur;
+
+/// L'empreinte d'un bloc : 32 octets qui résument son contenu. Deux blocs différents avec la même empreinte :
+/// personne ne sait en fabriquer pour BLAKE2b, et le hasard n'y arrivera pas.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Empreinte(pub [u8; 32]);
+
+impl fmt::Display for Empreinte {
+    /// En hexadécimal : deux caractères par octet. C'est aussi le nom du fichier.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|o| write!(f, "{o:02x}"))
+    }
+}
+impl fmt::Debug for Empreinte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// Ce qui est arrivé à un bloc qu'on a voulu ranger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rangement {
+    /// Il n'y était pas : il a été écrit.
+    Nouveau,
+    /// Il y était déjà, intact.
+    DejaLa,
+    /// Il y était, mais abîmé : il a été réécrit.
+    Repare,
+}
+
+/// Un dépôt ouvert.
+#[derive(Debug)]
+pub struct Depot {
+    racine: PathBuf,
+    /// Les blocs déjà écrits ou relus depuis l'ouverture : inutile de les relire encore.
+    verifies: HashSet<Empreinte>,
+    /// Les sous-dossiers de `blocs/` à synchroniser avant de compter sur leurs blocs.
+    a_synchroniser: BTreeSet<u8>,
+}
+
+impl Depot {
+    /// Crée un dépôt vide à `racine`, qui ne doit pas exister. Dossiers fermés aux autres comptes (700).
+    pub fn creer(racine: &Path) -> Result<Depot, Erreur> {
+        let creer = |chemin: &Path| {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(chemin)
+                .map_err(Erreur::systeme("créer le dossier", chemin))
+        };
+        creer(racine)?;
+        creer(&racine.join("tmp"))?;
+        let blocs = racine.join("blocs");
+        creer(&blocs)?;
+        // Les 256 sous-dossiers tout de suite : plus aucun dossier à créer pendant une sauvegarde.
+        for i in 0..=255u8 {
+            creer(&blocs.join(format!("{i:02x}")))?;
+        }
+        disque::synchroniser_dossier(&blocs)?;
+        disque::synchroniser_dossier(racine)?;
+        // Le nom du dépôt lui-même est rangé dans le dossier au-dessus.
+        if let Some(parent) = racine.parent().filter(|p| !p.as_os_str().is_empty()) {
+            disque::synchroniser_dossier(parent)?;
+        }
+        Ok(Depot::a(racine))
+    }
+
+    /// Le dépôt qui se trouve à `racine`.
+    fn a(racine: &Path) -> Depot {
+        Depot {
+            racine: racine.into(),
+            verifies: HashSet::new(),
+            a_synchroniser: BTreeSet::new(),
+        }
+    }
+
+    /// Le fichier où vit ce bloc.
+    pub fn chemin_du_bloc(&self, id: &Empreinte) -> PathBuf {
+        let nom = id.to_string();
+        self.racine.join("blocs").join(&nom[..2]).join(nom)
+    }
+
+    /// Range un bloc, s'il n'y est pas déjà. Rend son empreinte et ce qui s'est passé.
+    ///
+    /// Un bloc déjà présent est RELU avant d'être cru. Sinon, un bloc abîmé par le disque serait partagé par
+    /// toutes les sauvegardes suivantes, alors qu'on tient justement le bon contenu : on le répare.
+    pub fn ranger(&mut self, bloc: &[u8]) -> Result<(Empreinte, Rangement), Erreur> {
+        // On n'écrit jamais ce que `lire` refuserait.
+        if bloc.len() > TAILLE_MAX {
+            return Err(Erreur::Refus("bloc plus grand que le maximum".into()));
+        }
+        let id = empreinte(bloc);
+        if self.verifies.contains(&id) {
+            return Ok((id, Rangement::DejaLa));
+        }
+        let suite = match self.lire(&id) {
+            Ok(_) => Rangement::DejaLa,
+            Err(Erreur::Abime { raison: ABSENT, .. }) => Rangement::Nouveau,
+            Err(Erreur::Abime { .. }) => Rangement::Repare,
+            Err(e) => return Err(e),
+        };
+        if suite != Rangement::DejaLa {
+            disque::deposer(&self.racine.join("tmp"), &self.chemin_du_bloc(&id), bloc)?;
+        }
+        // Même pour un bloc déjà là : une sauvegarde coupée a pu l'écrire sans synchroniser le dossier.
+        self.a_synchroniser.insert(id.0[0]);
+        self.verifies.insert(id);
+        Ok((id, suite))
+    }
+
+    /// Attend que tous les blocs rangés soient retrouvables après une coupure. À appeler avant d'écrire quoi
+    /// que ce soit qui compte sur eux.
+    pub fn synchroniser(&mut self) -> Result<(), Erreur> {
+        while let Some(prefixe) = self.a_synchroniser.first().copied() {
+            let dossier = self.racine.join("blocs").join(format!("{prefixe:02x}"));
+            disque::synchroniser_dossier(&dossier)?;
+            // Retiré seulement APRÈS la réussite.
+            self.a_synchroniser.remove(&prefixe);
+        }
+        Ok(())
+    }
+
+    /// Relit un bloc et vérifie que son contenu correspond toujours à son empreinte.
+    /// Erreur `Abime` : absent, modifié ou tronqué. Un mauvais contenu n'est jamais rendu.
+    pub fn lire(&self, id: &Empreinte) -> Result<Vec<u8>, Erreur> {
+        let abime = |raison| Erreur::Abime {
+            quoi: format!("bloc {id}"),
+            raison,
+        };
+        let octets = disque::lire(&self.chemin_du_bloc(id), TAILLE_MAX as u64)?
+            .ok_or_else(|| abime(ABSENT))?;
+        if empreinte(&octets) != *id {
+            return Err(abime("abîmé ou modifié"));
+        }
+        Ok(octets)
+    }
+}
+
+const ABSENT: &str = "absent";
+
+/// L'empreinte d'un contenu.
+fn empreinte(octets: &[u8]) -> Empreinte {
+    Empreinte(Blake2b256::digest(octets).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disque::{GESTES, Geste};
+    use crate::essai::{Dossier, Hasard};
+    use std::fs;
+    use std::process::Command;
+
+    fn neuf(d: &Dossier) -> Depot {
+        Depot::creer(&d.chemin("depot")).unwrap()
+    }
+
+    fn nombre_de_blocs(racine: &Path) -> usize {
+        fs::read_dir(racine.join("blocs"))
+            .unwrap()
+            .map(|p| fs::read_dir(p.unwrap().path()).unwrap().count())
+            .sum()
+    }
+
+    #[test]
+    fn un_bloc_range_deux_fois_ne_prend_qu_une_place() {
+        let d = Dossier::nouveau();
+        let mut depot = neuf(&d);
+        let (id, suite) = depot.ranger(b"bonjour").unwrap();
+        assert_eq!(suite, Rangement::Nouveau);
+        assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
+        // Et après réouverture, sans rien en mémoire.
+        let mut depot = Depot::a(&d.chemin("depot"));
+        GESTES.take();
+        assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
+        assert_eq!(GESTES.take(), [], "un bloc intact n'est pas réécrit");
+        assert_eq!(depot.ranger(b"autre").unwrap().1, Rangement::Nouveau);
+        assert_eq!(nombre_de_blocs(&d.chemin("depot")), 2);
+        assert_eq!(depot.lire(&id).unwrap(), b"bonjour");
+    }
+
+    #[test]
+    fn des_blocs_au_hasard_reviennent_a_l_identique() {
+        let d = Dossier::nouveau();
+        let mut depot = neuf(&d);
+        let mut h = Hasard(10);
+        let blocs: Vec<_> = (0..40)
+            .map(|_| {
+                let n = h.sous(20_000);
+                h.octets(n)
+            })
+            .chain([vec![], vec![0; TAILLE_MAX]])
+            .collect();
+        let ids: Vec<_> = blocs.iter().map(|b| depot.ranger(b).unwrap().0).collect();
+        for (id, bloc) in ids.iter().zip(&blocs) {
+            assert_eq!(&depot.lire(id).unwrap(), bloc);
+        }
+    }
+
+    #[test]
+    fn un_bloc_trop_grand_est_refuse() {
+        let d = Dossier::nouveau();
+        assert!(neuf(&d).ranger(&vec![0; TAILLE_MAX + 1]).is_err());
+    }
+
+    #[test]
+    fn chaque_octet_abime_est_detecte_puis_repare() {
+        let d = Dossier::nouveau();
+        let bloc = Hasard(11).octets(300);
+        let (id, _) = neuf(&d).ranger(&bloc).unwrap();
+        let depot = Depot::a(&d.chemin("depot"));
+        let fichier = depot.chemin_du_bloc(&id);
+        let sain = fs::read(&fichier).unwrap();
+        let abime = |octets: &[u8], quoi: &str| {
+            fs::write(&fichier, octets).unwrap();
+            let r = depot.lire(&id);
+            assert!(matches!(r, Err(Erreur::Abime { .. })), "{quoi} : {r:?}");
+        };
+        for i in 0..sain.len() {
+            let mut faux = sain.clone();
+            faux[i] ^= 1 << (i % 8);
+            abime(&faux, &format!("octet {i} changé"));
+            abime(&sain[..i], &format!("coupé à {i}"));
+        }
+        abime(&[&sain[..], b"x"].concat(), "allongé");
+        // Ranger à nouveau le même bloc le remet en état.
+        let mut depot = Depot::a(&d.chemin("depot"));
+        assert_eq!(depot.ranger(&bloc), Ok((id, Rangement::Repare)));
+        assert_eq!(depot.lire(&id).unwrap(), bloc);
+    }
+
+    #[test]
+    fn un_bloc_a_la_place_d_un_autre_est_refuse() {
+        let d = Dossier::nouveau();
+        let mut depot = neuf(&d);
+        let (a, _) = depot.ranger(b"premier").unwrap();
+        let (b, _) = depot.ranger(b"second").unwrap();
+        fs::copy(depot.chemin_du_bloc(&a), depot.chemin_du_bloc(&b)).unwrap();
+        assert!(matches!(depot.lire(&b), Err(Erreur::Abime { .. })));
+    }
+
+    #[test]
+    fn creer_refuse_un_dossier_existant() {
+        let d = Dossier::nouveau();
+        assert!(Depot::creer(&d.0).is_err());
+    }
+
+    #[test]
+    fn synchroniser_couvre_aussi_les_blocs_deja_la() {
+        // Un bloc trouvé en place vient peut-être d'une sauvegarde coupée avant le `fsync` du dossier.
+        let d = Dossier::nouveau();
+        let (id, _) = neuf(&d).ranger(b"bloc").unwrap();
+        let mut depot = Depot::a(&d.chemin("depot"));
+        depot.ranger(b"bloc").unwrap();
+        GESTES.take();
+        depot.synchroniser().unwrap();
+        let dossier = depot.chemin_du_bloc(&id).parent().unwrap().to_path_buf();
+        assert_eq!(GESTES.take(), [Geste::Synchronise(dossier)]);
+    }
+
+    /// Le travail du processus qu'on tue. `#[ignore]` : il ne tourne que lancé par le test suivant.
+    #[test]
+    #[ignore = "lancé par une_coupure_ne_perd_rien"]
+    fn enfant_qui_range() {
+        let mut depot = Depot::a(Path::new(&std::env::var("GRENIER_ESSAI_DEPOT").unwrap()));
+        depot.ranger(b"nouveau bloc").unwrap();
+        depot.synchroniser().unwrap();
+    }
+
+    #[test]
+    fn une_coupure_ne_perd_rien() {
+        for n in 1.. {
+            let d = Dossier::nouveau();
+            let mut depot = neuf(&d);
+            let (ancien, _) = depot.ranger(b"ancien bloc").unwrap();
+            // On relance ce même programme de test, réduit à `enfant_qui_range`, et il meurt au n-ième instant.
+            let sortie = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "depot::tests::enfant_qui_range", "--ignored"])
+                .env("GRENIER_ESSAI_DEPOT", d.chemin("depot"))
+                .env("GRENIER_ESSAI_ARRET", n.to_string())
+                .output()
+                .unwrap();
+            // Après la « coupure » : l'ancien bloc est intact, le nouveau est entier ou absent, jamais abîmé.
+            let mut depot = Depot::a(&d.chemin("depot"));
+            assert_eq!(depot.lire(&ancien).unwrap(), b"ancien bloc");
+            let (id, suite) = depot.ranger(b"nouveau bloc").unwrap();
+            assert_ne!(suite, Rangement::Repare, "arrêt {n}");
+            assert_eq!(depot.lire(&id).unwrap(), b"nouveau bloc");
+            if sortie.status.success() {
+                // Le travail a fini avant l'arrêt demandé : tous les instants ont été essayés.
+                assert_eq!(n, 7, "nombre d'instants essayés");
+                return;
+            }
+        }
+    }
+}
