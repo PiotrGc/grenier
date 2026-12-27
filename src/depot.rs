@@ -291,6 +291,8 @@ mod tests {
             let mut depot = neuf(&d);
             let (ancien, _) = depot.ranger(b"ancien bloc").unwrap();
             // On relance ce même programme de test, réduit à `enfant_qui_range`, et il meurt au n-ième instant.
+            // Aucun enjeu de sécurité : le test ne fait que se relancer lui-même.
+            // nosemgrep: rust.lang.security.current-exe.current-exe
             let sortie = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "depot::tests::enfant_qui_range", "--ignored"])
                 .env("GRENIER_ESSAI_DEPOT", d.chemin("depot"))

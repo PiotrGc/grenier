@@ -39,6 +39,8 @@ pub struct Dossier(pub PathBuf);
 impl Dossier {
     pub fn nouveau() -> Dossier {
         let nom: u128 = u128::from_le_bytes(crate::disque::hasard().unwrap());
+        // Sûr dans un dossier partagé : 128 bits au hasard, et `create_dir` refuse un nom déjà pris.
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let chemin = std::env::temp_dir().join(format!("grenier-essai-{nom:032x}"));
         std::fs::create_dir(&chemin).unwrap();
         Dossier(chemin)
