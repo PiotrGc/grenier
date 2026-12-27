@@ -21,6 +21,8 @@ commandes :
 
 fn main() -> ExitCode {
     // `args_os` et pas `args` : un nom de fichier qui n'est pas de l'UTF-8 ne fait pas paniquer le programme.
+    // Semgrep rappelle que le premier argument (le nom du programme) peut mentir : `skip(1)` l'ignore.
+    // nosemgrep: rust.lang.security.args-os.args-os
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mots: Vec<Option<&str>> = arguments.iter().map(|a| a.to_str()).collect();
     let resultat = match mots.as_slice() {
