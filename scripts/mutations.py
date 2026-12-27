@@ -17,6 +17,7 @@ Code de sortie : 0 si tout est détecté et le témoin bien signalé, 1 sinon.
 import concurrent.futures
 import pathlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -34,22 +35,42 @@ MUTATIONS = [
     ("src/decoupe.rs", "(empreinte << 1)", "empreinte", "un_octet_insere_ne_change_que_les_premiers_blocs"),
     ("src/decoupe.rs", "new_from_slice(cle)", "new_from_slice(&[7; 32].map(|x| x | (cle[0] & 0)))", "une_autre_cle_decoupe_autrement"),
     ("src/decoupe.rs", "return Some(Err(e));", "let _ = e;", "une_erreur_de_lecture_est_rendue"),
-    ("src/decoupe.rs", "unwrap_or(self.tampon.len())", "unwrap_or(self.tampon.len().min(TAILLE_MIN))", "recoller, la_decoupe_est_figee"),
+    ("src/decoupe.rs", "unwrap_or(self.tampon.len())", "unwrap_or(self.tampon.len().min(TAILLE_MIN))", "la_decoupe_est_figee, recoller"),
     ("src/decoupe.rs", "(TAILLE_MAX - self.tampon.len()) as u64", "(TAILLE_MAX - self.tampon.len()).min(5000) as u64", "les_bornes_sont_respectees"),
     # disque.rs (V0.1)
     ("src/disque.rs", "synchroniser(&fichier, chemin)?;", "let _ = &fichier;", "le_contenu_est_synchronise_avant_le_changement_de_nom"),
     ("src/disque.rs", "let _ = fs::remove_file(&temporaire);", "let _ = &temporaire;", "un_echec_ne_laisse_pas_de_temporaire"),
     ("src/disque.rs", ".mode(0o600)", ".mode(0o644)", "deposer_remplace_en_600"),
-    ("src/disque.rs", "libc::O_NOFOLLOW | libc::O_NONBLOCK", "libc::O_NONBLOCK", "lire_refuse_lien"),
-    ("src/disque.rs", "if !fichier.metadata()?.is_file() {", "if false {", "lire_refuse_tube"),
-    ("src/disque.rs", ".take(borne + 1)", ".take(borne)", "lire_refuse_fichier_trop_grand"),
+    ("src/disque.rs", "libc::O_NOFOLLOW | libc::O_NONBLOCK", "libc::O_NONBLOCK", "lire_refuse_lien_tube_dossier_et_fichier_trop_grand"),
+    ("src/disque.rs", "if !fichier.metadata()?.is_file() {", "if false {", "lire_refuse_lien_tube_dossier_et_fichier_trop_grand"),
+    ("src/disque.rs", ".take(borne + 1)", ".take(borne)", "lire_refuse_lien_tube_dossier_et_fichier_trop_grand"),
     # depot.rs (V0.1)
-    ("src/depot.rs", "if empreinte(&octets) != *id {", "if false {", "chaque_octet_abime_est_detecte_puis_repare"),
     ("src/depot.rs", "Err(Erreur::Abime { .. }) => Rangement::Repare,", "Err(Erreur::Abime { .. }) => Rangement::DejaLa,", "chaque_octet_abime_est_detecte_puis_repare"),
     ("src/depot.rs", "if suite != Rangement::DejaLa {", "if true {", "un_bloc_range_deux_fois_ne_prend_qu_une_place"),
     ("src/depot.rs", "self.a_synchroniser.insert(id.0[0]);", "if suite == Rangement::Nouveau { self.a_synchroniser.insert(id.0[0]); }", "synchroniser_couvre_aussi_les_blocs_deja_la"),
     ("src/depot.rs", "disque::synchroniser_dossier(&dossier)?;", "let _ = &dossier;", "synchroniser_couvre_aussi_les_blocs_deja_la"),
     ("src/depot.rs", "if bloc.len() > TAILLE_MAX {", "if false {", "un_bloc_trop_grand_est_refuse"),
+    # depot.rs (V0.2)
+    ("src/depot.rs", '[b"bloc", &id.0[..]].concat()', '[b"bloc", &id.0[..0]].concat()', "un_bloc_a_la_place_d_un_autre_est_refuse"),
+    # crypto.rs (V0.2)
+    ("src/crypto.rs", "let nonce: [u8; TAILLE_NONCE] = hasard()?;", "let nonce = [0u8; TAILLE_NONCE];", "un_nonce_ne_ressert_jamais"),
+    ("src/crypto.rs", "aad: contexte, //", "aad: &[], //", "un_message_ne_s_ouvre_qu_intact_et_dans_son_contexte"),
+    ("src/crypto.rs", "let sel: [u8; TAILLE_SEL] = hasard()?;", "let sel = [0u8; TAILLE_SEL];", "deux_depots_n_ont_rien_en_commun"),
+    ("src/crypto.rs", "let tirage = Zeroizing::new(hasard::<96>()?);", "let tirage = [7u8; 96];", "deux_depots_n_ont_rien_en_commun"),
+    ("src/crypto.rs", "new_from_slice(self.cle(1))", "new_from_slice(self.cle(0))", "un_vieux_config_s_ouvre_toujours"),
+    ("src/crypto.rs", "self.0[n * 32..]", "self.0[n * 0..]", "deux_depots_n_ont_rien_en_commun (clés différentes)"),
+    ("src/crypto.rs", "if !(M.contains(&m) && T.contains(&t) && P.contains(&p)) {", "if !(M.contains(&m) && T.contains(&t)) {", "des_reglages_demesures (voies)"),
+    ("src/crypto.rs", "if !(M.contains(&m) && T.contains(&t) && P.contains(&p)) {", "if !(M.contains(&m) && P.contains(&p)) {", "des_reglages_demesures (passes)"),
+    ("src/crypto.rs", "RangeInclusive<u32> = 64 * 1024..=", "RangeInclusive<u32> = 64 * 1024 - 1..=", "des_reglages_demesures (mémoire, plancher)"),
+    ("src/crypto.rs", "..=2 * 1024 * 1024;", "..=2 * 1024 * 1024 + 1;", "des_reglages_demesures (mémoire, plafond)"),
+    ("src/crypto.rs", "Algorithm::Argon2id", "Algorithm::Argon2d", "un_vieux_config_s_ouvre_toujours"),
+    ("src/crypto.rs", "Version::V0x13", "Version::V0x10", "un_vieux_config_s_ouvre_toujours"),
+    ("src/crypto.rs", "sceller(&cle, &config, &cles.0)?", "sceller(&cle, &config[..8], &cles.0)?", "config_aller_retour"),
+    ("src/crypto.rs", "if config.len() != TAILLE_CONFIG {", "if config.len() < TAILLE_CLAIR {", "chaque_octet_de_config_modifie_est_refuse"),
+    ("src/crypto.rs", 'write!(f, "Cles([masquées])")', 'write!(f, "Cles({:?})", self.0)', "debug_ne_montre_pas_les_cles"),
+    # saisie.rs (V0.2)
+    ("src/saisie.rs", "if nombre_de_caracteres(&premier) < MOT_DE_PASSE_MIN {", "if false {", "creer_refuse_les_mauvaises_saisies"),
+    ("src/saisie.rs", "if *premier != *second {", "if false {", "creer_refuse_les_mauvaises_saisies"),
 ]
 
 # Invalide exprès (parenthèse manquante) : doit sortir « NE COMPILE PAS ».
@@ -59,17 +80,23 @@ TEMOIN = ("src/decoupe.rs", "self.tampon.is_empty()", "self.tampon.is_empty(", "
 TEMOIN_NEUTRE = ("src/decoupe.rs", "// `wrapping_add` : l'addition", "// (neutre) `wrapping_add` : l'addition", "témoin neutre")
 
 
-def cargo(copie, *arguments):
+def tests_verts(copie, nom=""):
+    """Lance les tests dont le nom contient `nom` (tous par défaut), sauf celui des vrais réglages d'Argon2id : quatre fois 2 Gio en même temps ne
+    tiendraient pas dans la mémoire du conteneur, et l'échec passerait pour une mutation détectée."""
+    return cargo(copie, "test", options=["--", nom, "--skip", "vrais_reglages"])
+
+
+def cargo(copie, *arguments, options=()):
     """Lance cargo dans une copie du dépôt ; rend True si la commande réussit. Sortie masquée.
     `--locked` : Cargo.lock n'est jamais modifié en silence."""
-    commande = ["cargo", *arguments, "--locked", "--quiet"]
+    commande = ["cargo", *arguments, "--locked", "--quiet", *options]
     try:
         return subprocess.run(commande, cwd=copie, capture_output=True, timeout=120).returncode == 0
     except subprocess.TimeoutExpired:
         return False  # une mutation peut créer une boucle sans fin : les tests n'ont pas réussi
 
 
-def essayer(copie, fichier, avant, apres):
+def essayer(copie, fichier, avant, apres, raison):
     """Applique une mutation dans la copie, lance les tests, remet le fichier. Rend le verdict (texte)."""
     chemin = copie / fichier
     origine = chemin.read_bytes()
@@ -81,9 +108,13 @@ def essayer(copie, fichier, avant, apres):
         chemin.write_text(texte.replace(avant, apres))
         if not cargo(copie, "test", "--no-run"):
             return "NE COMPILE PAS"
+        # D'abord le seul test nommé, bien plus rapide. S'il ne voit rien, toute la suite.
+        nom = re.match(r"\w*", raison).group()
+        if nom != "témoin" and not tests_verts(copie, nom):
+            return "DÉTECTÉE"
         # Une mutation qui survit est relancée : un test instable ne doit pas faire conclure trop vite.
         for _ in range(2):
-            if not cargo(copie, "test"):
+            if not tests_verts(copie):
                 return "DÉTECTÉE"
         return "SURVIVANTE"
     finally:
@@ -108,7 +139,7 @@ def main():
         libres = queue.Queue()
         with concurrent.futures.ThreadPoolExecutor(OUVRIERS) as ouvriers:
             copies = list(ouvriers.map(lambda n: copier(dossier, n), range(OUVRIERS)))
-            if not cargo(copies[0], "test"):
+            if not tests_verts(copies[0]):
                 sys.exit("Les tests échouent AVANT toute mutation : corrige d'abord.")
             for copie in copies:
                 libres.put(copie)
@@ -117,7 +148,7 @@ def main():
                 (fichier, avant, apres, raison), attendu = travail
                 copie = libres.get()
                 try:
-                    return essayer(copie, fichier, avant, apres), attendu, fichier, raison
+                    return essayer(copie, fichier, avant, apres, raison), attendu, fichier, raison
                 finally:
                     libres.put(copie)
 

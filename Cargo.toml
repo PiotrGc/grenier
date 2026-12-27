@@ -1,6 +1,6 @@
 [package]
 name = "grenier"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # 1.100 : la version de l'image des outils (outils.Dockerfile). Rien de plus ancien n'est testé.
 rust-version = "1.100"
@@ -8,6 +8,12 @@ description = "Sauvegarde chiffrée et dédupliquée, écrite à la main pour ap
 publish = false
 
 [dependencies]
+# Chiffrement authentifié XChaCha20-Poly1305 (RustCrypto, audit NCC Group de 2020), et Argon2id (RFC 9106) pour
+# transformer le mot de passe en clé. Mêmes versions que `coffre`. `zeroize` : ils effacent leur copie des clés.
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+# Effacement des clés et du mot de passe en mémoire, d'une façon que le compilateur ne peut pas retirer.
+zeroize = "1.9.2"
 # Empreintes BLAKE2b (RFC 7693), avec clé. RustCrypto, même version que celle déjà utilisée par Argon2 dans `coffre`.
 blake2 = "0.11.0"
 # Le hasard du système (l'appel `getrandom` du noyau Linux). RustCrypto s'en sert déjà.
@@ -15,10 +21,17 @@ getrandom = "0.4.4"
 # Constantes et appels système sans équivalent dans std : ouvrir sans suivre un lien (`O_NOFOLLOW`).
 libc = "0.2.191"
 
-# BLAKE2 optimisé même dans le build de développement : sinon les tests, qui passent des Mio dedans, traînent.
+# La cryptographie est optimisée même dans le build de développement : sinon les tests traînent.
 [profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
 opt-level = 3
 
 # Le code de grenier aussi, un peu : la découpe lit chaque octet un par un.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only" # les numéros de ligne suffisent, et la compilation va plus vite

@@ -1,9 +1,10 @@
-//! Le dépôt : un dossier où chaque bloc est rangé sous son empreinte, une seule fois (V0.1).
+//! Le dépôt : un dossier où chaque bloc est rangé sous son empreinte, une seule fois (V0.1),
+//! et chiffré (V0.2).
 //! Utilisé par : la sauvegarde.
-//! En V0.1, les blocs sont encore EN CLAIR. Le chiffrement arrive en V0.2.
 //!
 //! Disposition :
-//!   blocs/ab/ab34…   un fichier par bloc ; `ab` : les deux premiers caractères de son empreinte
+//!   config           les clés du dépôt, protégées par le mot de passe (voir `crypto.rs`)
+//!   blocs/ab/ab34…   un fichier chiffré par bloc ; `ab` : les deux premiers caractères de son empreinte
 //!   tmp/             les écritures en cours ; un reste de coupure y est sans danger
 
 use std::collections::{BTreeSet, HashSet};
@@ -12,9 +13,8 @@ use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use blake2::{Blake2b256, Digest};
-
-use crate::decoupe::TAILLE_MAX;
+use crate::crypto::{self, Cles, Parametres};
+use crate::decoupe::{TAILLE_MAX, Table};
 use crate::disque;
 use crate::erreur::Erreur;
 
@@ -50,6 +50,7 @@ pub enum Rangement {
 #[derive(Debug)]
 pub struct Depot {
     racine: PathBuf,
+    cles: Cles,
     /// Les blocs déjà écrits ou relus depuis l'ouverture : inutile de les relire encore.
     verifies: HashSet<Empreinte>,
     /// Les sous-dossiers de `blocs/` à synchroniser avant de compter sur leurs blocs.
@@ -58,7 +59,12 @@ pub struct Depot {
 
 impl Depot {
     /// Crée un dépôt vide à `racine`, qui ne doit pas exister. Dossiers fermés aux autres comptes (700).
-    pub fn creer(racine: &Path) -> Result<Depot, Erreur> {
+    /// `parametres` : le coût d'Argon2id, `crypto::PARAMETRES` sauf dans les tests.
+    pub fn creer(
+        racine: &Path,
+        mot_de_passe: &[u8],
+        parametres: &Parametres,
+    ) -> Result<Depot, Erreur> {
         let creer = |chemin: &Path| {
             DirBuilder::new()
                 .mode(0o700)
@@ -74,21 +80,40 @@ impl Depot {
             creer(&blocs.join(format!("{i:02x}")))?;
         }
         disque::synchroniser_dossier(&blocs)?;
+        // `config` en dernier : tant qu'il n'est pas là, ce dossier n'est pas un dépôt. Une création coupée
+        // ne peut donc pas passer pour un dépôt vide.
+        let (cles, config) = crypto::creer_config(mot_de_passe, parametres)?;
+        disque::deposer(&racine.join("tmp"), &racine.join("config"), &config)?;
         disque::synchroniser_dossier(racine)?;
         // Le nom du dépôt lui-même est rangé dans le dossier au-dessus.
         if let Some(parent) = racine.parent().filter(|p| !p.as_os_str().is_empty()) {
             disque::synchroniser_dossier(parent)?;
         }
-        Ok(Depot::a(racine))
+        Ok(Depot::avec(racine, cles))
     }
 
-    /// Le dépôt qui se trouve à `racine`.
-    fn a(racine: &Path) -> Depot {
+    /// Ouvre un dépôt existant. Erreurs : `Refus` (pas un dépôt), `Abime`, `MotDePasse`.
+    pub fn ouvrir(racine: &Path, mot_de_passe: &[u8]) -> Result<Depot, Erreur> {
+        let config = disque::lire(&racine.join("config"), crypto::TAILLE_CONFIG as u64)?
+            .ok_or_else(|| Erreur::Refus(format!("pas de dépôt grenier dans {racine:?}")))?;
+        Ok(Depot::avec(
+            racine,
+            crypto::ouvrir_config(mot_de_passe, &config)?,
+        ))
+    }
+
+    fn avec(racine: &Path, cles: Cles) -> Depot {
         Depot {
             racine: racine.into(),
+            cles,
             verifies: HashSet::new(),
             a_synchroniser: BTreeSet::new(),
         }
+    }
+
+    /// La table de découpe propre à ce dépôt.
+    pub fn table(&self) -> Table {
+        self.cles.table()
     }
 
     /// Le fichier où vit ce bloc.
@@ -106,7 +131,7 @@ impl Depot {
         if bloc.len() > TAILLE_MAX {
             return Err(Erreur::Refus("bloc plus grand que le maximum".into()));
         }
-        let id = empreinte(bloc);
+        let id = Empreinte(self.cles.empreinte(bloc));
         if self.verifies.contains(&id) {
             return Ok((id, Rangement::DejaLa));
         }
@@ -117,7 +142,8 @@ impl Depot {
             Err(e) => return Err(e),
         };
         if suite != Rangement::DejaLa {
-            disque::deposer(&self.racine.join("tmp"), &self.chemin_du_bloc(&id), bloc)?;
+            let scelle = self.cles.sceller(&contexte(&id), bloc)?;
+            disque::deposer(&self.racine.join("tmp"), &self.chemin_du_bloc(&id), &scelle)?;
         }
         // Même pour un bloc déjà là : une sauvegarde coupée a pu l'écrire sans synchroniser le dossier.
         self.a_synchroniser.insert(id.0[0]);
@@ -137,27 +163,27 @@ impl Depot {
         Ok(())
     }
 
-    /// Relit un bloc et vérifie que son contenu correspond toujours à son empreinte.
-    /// Erreur `Abime` : absent, modifié ou tronqué. Un mauvais contenu n'est jamais rendu.
+    /// Relit et déchiffre un bloc.
+    /// Erreur `Abime` : absent, modifié, tronqué, ou pris à un autre nom. Un mauvais contenu n'est jamais rendu.
     pub fn lire(&self, id: &Empreinte) -> Result<Vec<u8>, Erreur> {
         let abime = |raison| Erreur::Abime {
             quoi: format!("bloc {id}"),
             raison,
         };
-        let octets = disque::lire(&self.chemin_du_bloc(id), TAILLE_MAX as u64)?
-            .ok_or_else(|| abime(ABSENT))?;
-        if empreinte(&octets) != *id {
-            return Err(abime("abîmé ou modifié"));
-        }
-        Ok(octets)
+        let borne = (TAILLE_MAX + crypto::SURCOUT) as u64;
+        let scelle = disque::lire(&self.chemin_du_bloc(id), borne)?.ok_or_else(|| abime(ABSENT))?;
+        self.cles
+            .ouvrir(&contexte(id), &scelle)
+            .ok_or_else(|| abime("abîmé ou modifié"))
     }
 }
 
 const ABSENT: &str = "absent";
 
-/// L'empreinte d'un contenu.
-fn empreinte(octets: &[u8]) -> Empreinte {
-    Empreinte(Blake2b256::digest(octets).into())
+/// Le contexte d'un bloc pour le chiffrement : son nom. Un bloc copié à la place d'un autre ne s'ouvre pas.
+/// Le mot `bloc` empêche aussi de faire passer un bloc pour autre chose (une liste de sauvegarde, en V0.3).
+fn contexte(id: &Empreinte) -> Vec<u8> {
+    [b"bloc", &id.0[..]].concat()
 }
 
 #[cfg(test)]
@@ -168,8 +194,15 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    const MDP: &[u8] = b"mot de passe fictif";
+
     fn neuf(d: &Dossier) -> Depot {
-        Depot::creer(&d.chemin("depot")).unwrap()
+        Depot::creer(&d.chemin("depot"), MDP, &crypto::ESSAI).unwrap()
+    }
+
+    /// Rouvre le dépôt du test, sans rien en mémoire.
+    fn rouvrir(d: &Dossier) -> Depot {
+        Depot::ouvrir(&d.chemin("depot"), MDP).unwrap()
     }
 
     fn nombre_de_blocs(racine: &Path) -> usize {
@@ -187,7 +220,7 @@ mod tests {
         assert_eq!(suite, Rangement::Nouveau);
         assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
         // Et après réouverture, sans rien en mémoire.
-        let mut depot = Depot::a(&d.chemin("depot"));
+        let mut depot = rouvrir(&d);
         GESTES.take();
         assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
         assert_eq!(GESTES.take(), [], "un bloc intact n'est pas réécrit");
@@ -225,7 +258,7 @@ mod tests {
         let d = Dossier::nouveau();
         let bloc = Hasard(11).octets(300);
         let (id, _) = neuf(&d).ranger(&bloc).unwrap();
-        let depot = Depot::a(&d.chemin("depot"));
+        let depot = rouvrir(&d);
         let fichier = depot.chemin_du_bloc(&id);
         let sain = fs::read(&fichier).unwrap();
         let abime = |octets: &[u8], quoi: &str| {
@@ -241,7 +274,7 @@ mod tests {
         }
         abime(&[&sain[..], b"x"].concat(), "allongé");
         // Ranger à nouveau le même bloc le remet en état.
-        let mut depot = Depot::a(&d.chemin("depot"));
+        let mut depot = rouvrir(&d);
         assert_eq!(depot.ranger(&bloc), Ok((id, Rangement::Repare)));
         assert_eq!(depot.lire(&id).unwrap(), bloc);
     }
@@ -257,9 +290,36 @@ mod tests {
     }
 
     #[test]
+    fn rien_n_est_lisible_sans_le_mot_de_passe() {
+        let d = Dossier::nouveau();
+        let bloc = b"un texte bien reconnaissable".repeat(100);
+        let (id, _) = neuf(&d).ranger(&bloc).unwrap();
+        let fichier = fs::read(rouvrir(&d).chemin_du_bloc(&id)).unwrap();
+        assert!(!fichier.windows(8).any(|f| bloc.windows(8).any(|b| f == b)));
+        // Le nom du bloc n'est pas l'empreinte publique, que n'importe qui saurait calculer.
+        let publique: [u8; 32] = <blake2::Blake2b256 as blake2::Digest>::digest(&bloc).into();
+        assert_ne!(id.0, publique);
+        assert_eq!(
+            Depot::ouvrir(&d.chemin("depot"), b"un autre mot de passe").unwrap_err(),
+            Erreur::MotDePasse
+        );
+    }
+
+    #[test]
+    fn une_creation_coupee_n_est_pas_un_depot() {
+        let d = Dossier::nouveau();
+        neuf(&d);
+        fs::remove_file(d.chemin("depot/config")).unwrap();
+        assert!(matches!(
+            Depot::ouvrir(&d.chemin("depot"), MDP),
+            Err(Erreur::Refus(_))
+        ));
+    }
+
+    #[test]
     fn creer_refuse_un_dossier_existant() {
         let d = Dossier::nouveau();
-        assert!(Depot::creer(&d.0).is_err());
+        assert!(Depot::creer(&d.0, MDP, &crypto::ESSAI).is_err());
     }
 
     #[test]
@@ -267,7 +327,7 @@ mod tests {
         // Un bloc trouvé en place vient peut-être d'une sauvegarde coupée avant le `fsync` du dossier.
         let d = Dossier::nouveau();
         let (id, _) = neuf(&d).ranger(b"bloc").unwrap();
-        let mut depot = Depot::a(&d.chemin("depot"));
+        let mut depot = rouvrir(&d);
         depot.ranger(b"bloc").unwrap();
         GESTES.take();
         depot.synchroniser().unwrap();
@@ -279,7 +339,11 @@ mod tests {
     #[test]
     #[ignore = "lancé par une_coupure_ne_perd_rien"]
     fn enfant_qui_range() {
-        let mut depot = Depot::a(Path::new(&std::env::var("GRENIER_ESSAI_DEPOT").unwrap()));
+        let mut depot = Depot::ouvrir(
+            Path::new(&std::env::var("GRENIER_ESSAI_DEPOT").unwrap()),
+            MDP,
+        )
+        .unwrap();
         depot.ranger(b"nouveau bloc").unwrap();
         depot.synchroniser().unwrap();
     }
@@ -300,7 +364,7 @@ mod tests {
                 .output()
                 .unwrap();
             // Après la « coupure » : l'ancien bloc est intact, le nouveau est entier ou absent, jamais abîmé.
-            let mut depot = Depot::a(&d.chemin("depot"));
+            let mut depot = rouvrir(&d);
             assert_eq!(depot.lire(&ancien).unwrap(), b"ancien bloc");
             let (id, suite) = depot.ranger(b"nouveau bloc").unwrap();
             assert_ne!(suite, Rangement::Repare, "arrêt {n}");

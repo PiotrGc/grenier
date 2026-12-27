@@ -1,0 +1,85 @@
+//! Essais du vrai programme, lancé comme un utilisateur le ferait.
+//! Toujours dans un dossier temporaire, avec de faux fichiers et un faux mot de passe.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+/// Un dossier temporaire effacé à la fin du test.
+struct Dossier(std::path::PathBuf);
+impl Dossier {
+    fn nouveau(nom: &str) -> Dossier {
+        // Sûr ici : seulement de fausses données, et `create_dir` refuse un nom déjà pris.
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
+        let chemin = std::env::temp_dir().join(format!("grenier-{nom}-{}", std::process::id()));
+        std::fs::create_dir(&chemin).unwrap();
+        Dossier(chemin)
+    }
+}
+impl Drop for Dossier {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lance `grenier` dans `dossier` et lui envoie `saisie` sur l'entrée standard.
+fn grenier(dossier: &Path, arguments: &[&str], saisie: &str) -> Output {
+    let mut enfant = Command::new(env!("CARGO_BIN_EXE_grenier"))
+        .args(arguments)
+        .current_dir(dossier)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // L'erreur est ignorée : un programme qui refuse la commande n'attend pas la saisie.
+    let _ = enfant.stdin.take().unwrap().write_all(saisie.as_bytes());
+    enfant.wait_with_output().unwrap()
+}
+
+#[test]
+fn creer_refuse_les_mauvaises_saisies() {
+    let d = Dossier::nouveau("saisies");
+    let creer = ["--mot-de-passe-stdin", "creer", "depot"];
+    for saisie in [
+        "trop court\ntrop court\n",
+        "mot de passe fictif\nmot de passe different\n",
+        "",
+    ] {
+        let r = grenier(&d.0, &creer, saisie);
+        assert_eq!(r.status.code(), Some(2), "{saisie:?}");
+        assert!(!d.0.join("depot").exists());
+        assert!(!String::from_utf8_lossy(&r.stderr).contains("fictif"));
+    }
+}
+
+#[test]
+fn le_mot_de_passe_n_est_jamais_accepte_en_argument() {
+    let d = Dossier::nouveau("argument");
+    for arguments in [
+        &["creer", "depot", "mot de passe fictif"][..],
+        &["creer", "depot", "--mot-de-passe", "mot de passe fictif"],
+        &["creer", "depot", "--mot-de-passe-stdin"],
+        &[],
+    ] {
+        let r = grenier(&d.0, arguments, "");
+        assert_eq!(r.status.code(), Some(1), "{arguments:?}");
+        assert!(!d.0.join("depot").exists());
+    }
+}
+
+/// Le seul test avec les vrais réglages d'Argon2id (2 Gio, environ 2 secondes par ouverture).
+#[test]
+fn creer_un_depot_avec_les_vrais_reglages() {
+    let d = Dossier::nouveau("vrais-reglages");
+    let mdp = "mot de passe fictif\n".repeat(2);
+    let creer = ["--mot-de-passe-stdin", "creer", "depot"];
+    let r = grenier(&d.0, &creer, &mdp);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let config = std::fs::read(d.0.join("depot/config")).unwrap();
+    // 2 Gio en Kio, écrits dans `config` : le vrai programme n'utilise pas les réglages faibles des tests.
+    assert_eq!(config[8..12], (2u32 * 1024 * 1024).to_le_bytes());
+    // Une seconde création au même endroit est refusée, et ne touche à rien.
+    assert_eq!(grenier(&d.0, &creer, &mdp).status.code(), Some(2));
+    assert_eq!(std::fs::read(d.0.join("depot/config")).unwrap(), config);
+}

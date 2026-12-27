@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub enum Erreur {
     /// Quelque chose du dépôt est absent, abîmé ou modifié : `quoi` dit lequel, `raison` pourquoi.
     Abime { quoi: String, raison: &'static str },
+    /// Les clés du dépôt n'ont pas pu être déchiffrées. Mauvais mot de passe ou fichier `config` abîmé : le
+    /// chiffrement authentifié ne permet pas de savoir lequel des deux.
+    MotDePasse,
     /// Une demande refusée exprès (le dossier existe déjà, un chemin dangereux…).
     Refus(String),
     /// Le système a refusé une opération : `action` sur `chemin`, et ce qu'il a répondu.
@@ -37,6 +40,7 @@ impl fmt::Display for Erreur {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Erreur::Abime { quoi, raison } => write!(f, "{quoi} : {raison}"),
+            Erreur::MotDePasse => write!(f, "mot de passe incorrect, ou fichier config abîmé"),
             Erreur::Refus(raison) => write!(f, "{raison}"),
             // `{:?}` sur le chemin : les retours à la ligne et les codes de terminal cachés dans un nom de
             // fichier sont échappés. Un nom piégé ne peut donc pas falsifier l'affichage.
