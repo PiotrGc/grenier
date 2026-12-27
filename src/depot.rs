@@ -5,6 +5,7 @@
 //! Disposition :
 //!   config           les clés du dépôt, protégées par le mot de passe (voir `crypto.rs`)
 //!   blocs/ab/ab34…   un fichier chiffré par bloc ; `ab` : les deux premiers caractères de son empreinte
+//!   sauvegardes/…    un fichier chiffré par sauvegarde : la liste de ses fichiers (V0.3)
 //!   tmp/             les écritures en cours ; un reste de coupure y est sans danger
 
 use std::collections::{BTreeSet, HashSet};
@@ -73,6 +74,7 @@ impl Depot {
         };
         creer(racine)?;
         creer(&racine.join("tmp"))?;
+        creer(&racine.join("sauvegardes"))?;
         let blocs = racine.join("blocs");
         creer(&blocs)?;
         // Les 256 sous-dossiers tout de suite : plus aucun dossier à créer pendant une sauvegarde.
@@ -109,6 +111,11 @@ impl Depot {
             verifies: HashSet::new(),
             a_synchroniser: BTreeSet::new(),
         }
+    }
+
+    /// Le dossier du dépôt.
+    pub fn racine(&self) -> &Path {
+        &self.racine
     }
 
     /// La table de découpe propre à ce dépôt.
@@ -151,9 +158,8 @@ impl Depot {
         Ok((id, suite))
     }
 
-    /// Attend que tous les blocs rangés soient retrouvables après une coupure. À appeler avant d'écrire quoi
-    /// que ce soit qui compte sur eux.
-    pub fn synchroniser(&mut self) -> Result<(), Erreur> {
+    /// Attend que tous les blocs rangés soient retrouvables après une coupure.
+    fn synchroniser(&mut self) -> Result<(), Erreur> {
         while let Some(prefixe) = self.a_synchroniser.first().copied() {
             let dossier = self.racine.join("blocs").join(format!("{prefixe:02x}"));
             disque::synchroniser_dossier(&dossier)?;
@@ -176,14 +182,87 @@ impl Depot {
             .ouvrir(&contexte(id), &scelle)
             .ok_or_else(|| abime("abîmé ou modifié"))
     }
+
+    /// Enregistre une sauvegarde : le geste qui la fait exister. Tous ses blocs sont d'abord synchronisés,
+    /// ICI, pour que l'ordre ne puisse pas être oublié par l'appelant.
+    pub fn deposer_sauvegarde(&mut self, nom: &str, liste: &[u8]) -> Result<(), Erreur> {
+        if liste.len() > LISTE_MAX {
+            return Err(Erreur::Refus(
+                "trop de fichiers pour une seule sauvegarde (liste de plus de 64 Mio)".into(),
+            ));
+        }
+        self.synchroniser()?;
+        let scelle = self.cles.sceller(&contexte_sauvegarde(nom), liste)?;
+        let dossier = self.racine.join("sauvegardes");
+        disque::deposer(&self.racine.join("tmp"), &dossier.join(nom), &scelle)?;
+        disque::synchroniser_dossier(&dossier)
+    }
+
+    /// Relit la liste d'une sauvegarde. Le nom peut venir de la ligne de commande : il est vérifié avant de
+    /// devenir un chemin, sinon `../config` ferait lire autre chose.
+    pub fn lire_sauvegarde(&self, nom: &str) -> Result<Vec<u8>, Erreur> {
+        let abime = |raison| Erreur::Abime {
+            quoi: format!("sauvegarde {nom:?}"),
+            raison,
+        };
+        let permis = |o: u8| o.is_ascii_alphanumeric() || o == b'-' || o == b'_';
+        if nom.is_empty() || !nom.bytes().all(permis) {
+            return Err(abime("ce n'est pas un nom de sauvegarde"));
+        }
+        let chemin = self.racine.join("sauvegardes").join(nom);
+        let scelle = disque::lire(&chemin, (LISTE_MAX + crypto::SURCOUT) as u64)?
+            .ok_or_else(|| abime(ABSENT))?;
+        self.cles
+            .ouvrir(&contexte_sauvegarde(nom), &scelle)
+            .ok_or_else(|| abime("abîmée ou modifiée"))
+    }
+
+    /// Les noms des sauvegardes, de la plus ancienne à la plus récente (ils commencent par la date).
+    pub fn sauvegardes(&self) -> Result<Vec<String>, Erreur> {
+        let mut noms: Vec<_> = fichiers(&self.racine.join("sauvegardes"))?
+            .iter()
+            // Un nom étranger n'est pas caché : `lire_sauvegarde` le refusera, et `verifier` le dira.
+            .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        noms.sort_unstable();
+        Ok(noms)
+    }
+
+    /// Tous les fichiers présents dans `blocs/`.
+    pub fn fichiers_de_blocs(&self) -> Result<Vec<PathBuf>, Erreur> {
+        let mut tous = Vec::new();
+        for dossier in fichiers(&self.racine.join("blocs"))? {
+            tous.extend(fichiers(&dossier)?);
+        }
+        Ok(tous)
+    }
 }
+
+/// Les chemins de tout ce que contient un dossier.
+fn fichiers(dossier: &Path) -> Result<Vec<PathBuf>, Erreur> {
+    let echec = || Erreur::systeme("lister", dossier);
+    std::fs::read_dir(dossier)
+        .map_err(echec())?
+        .map(|e| e.map(|e| e.path()).map_err(echec()))
+        .collect()
+}
+
+/// La plus grande liste acceptée.
+/// shortcut: toute la liste tient en mémoire, au plus 64 Mio (environ 400 000 fichiers) ; la découper en blocs
+/// si un jour ça ne suffit plus.
+const LISTE_MAX: usize = 64 * 1024 * 1024;
 
 const ABSENT: &str = "absent";
 
 /// Le contexte d'un bloc pour le chiffrement : son nom. Un bloc copié à la place d'un autre ne s'ouvre pas.
-/// Le mot `bloc` empêche aussi de faire passer un bloc pour autre chose (une liste de sauvegarde, en V0.3).
+/// Le mot `bloc` empêche aussi de faire passer un bloc pour autre chose (une liste de sauvegarde).
 fn contexte(id: &Empreinte) -> Vec<u8> {
     [b"bloc", &id.0[..]].concat()
+}
+
+/// Le contexte d'une sauvegarde : son nom. En renommer une pour la faire passer pour plus récente se voit.
+fn contexte_sauvegarde(nom: &str) -> Vec<u8> {
+    [b"sauvegarde", nom.as_bytes()].concat()
 }
 
 #[cfg(test)]

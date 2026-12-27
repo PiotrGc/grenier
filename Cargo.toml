@@ -1,6 +1,6 @@
 [package]
 name = "grenier"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # 1.100 : la version de l'image des outils (outils.Dockerfile). Rien de plus ancien n'est testé.
 rust-version = "1.100"

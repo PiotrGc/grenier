@@ -13,13 +13,22 @@ use grenier::crypto;
 use grenier::decoupe::{Decoupeur, Table};
 use grenier::depot::Depot;
 use grenier::erreur::Erreur;
+use grenier::manifeste::Genre;
 use grenier::saisie::{self, Saisie};
+use grenier::sauvegarde;
 
 const AIDE: &str = "\
 usage : grenier [--mot-de-passe-stdin] <commande>
 
 commandes :
   creer <depot>        crée un dépôt vide (mot de passe : 12 caractères au moins, demandé deux fois)
+  sauvegarder <depot> <dossier>
+                       ajoute une sauvegarde du dossier
+  lister <depot>       montre les sauvegardes, de la plus ancienne à la plus récente
+  restaurer <depot> <sauvegarde> <destination>
+                       refait le dossier dans <destination>, qui ne doit pas exister
+                       (<sauvegarde> : un nom donné par `lister`, ou `derniere`)
+  verifier <depot>     relit tout le dépôt et dit ce qui est abîmé
   decouper <fichier>   montre les blocs d'un fichier, sans rien écrire
   aide                 affiche cette aide
 
@@ -49,6 +58,17 @@ fn main() -> ExitCode {
             .map_err(echec_affichage),
         [Some("creer"), _] => creer(saisie, Path::new(&arguments[1])),
         // Le chemin est pris tel quel dans `arguments`, même s'il n'est pas de l'UTF-8.
+        [Some("sauvegarder"), _, _] => {
+            sauvegarder(saisie, Path::new(&arguments[1]), Path::new(&arguments[2]))
+        }
+        [Some("lister"), _] => lister(saisie, Path::new(&arguments[1])),
+        [Some("restaurer"), _, Some(nom), _] => restaurer(
+            saisie,
+            Path::new(&arguments[1]),
+            nom,
+            Path::new(&arguments[3]),
+        ),
+        [Some("verifier"), _] => verifier(saisie, Path::new(&arguments[1])),
         [Some("decouper"), _] => decouper(Path::new(&arguments[1])),
         _ => {
             eprint!("{AIDE}");
@@ -73,8 +93,113 @@ fn echec_affichage(e: io::Error) -> Erreur {
 fn creer(saisie: Saisie, chemin: &Path) -> Result<(), Erreur> {
     let mot_de_passe = saisie::nouveau_mot_de_passe(saisie)?;
     Depot::creer(chemin, &mot_de_passe, &crypto::PARAMETRES)?;
-    println!("dépôt créé : {chemin:?}");
-    Ok(())
+    dire(format_args!("dépôt créé : {chemin:?}"))
+}
+
+/// Affiche une ligne. Contrairement à `println!`, une sortie fermée donne une erreur et pas une panique.
+fn dire(ligne: std::fmt::Arguments) -> Result<(), Erreur> {
+    writeln!(io::stdout(), "{ligne}").map_err(echec_affichage)
+}
+
+/// Demande le mot de passe et ouvre le dépôt.
+fn ouvrir(saisie: Saisie, depot: &Path) -> Result<Depot, Erreur> {
+    let mot_de_passe = saisie.demander("Mot de passe du dépôt : ")?;
+    Depot::ouvrir(depot, &mot_de_passe)
+}
+
+/// Des octets en Mio, plus faciles à lire.
+fn mio(octets: u64) -> String {
+    format!("{:.1} Mio", octets as f64 / (1024.0 * 1024.0))
+}
+
+/// Ajoute une sauvegarde et dit ce qu'elle a coûté.
+fn sauvegarder(saisie: Saisie, depot: &Path, source: &Path) -> Result<(), Erreur> {
+    let b = sauvegarde::sauvegarder(&mut ouvrir(saisie, depot)?, source)?;
+    for chemin in &b.ignores {
+        // Sur la sortie d'erreur, pour rester visible même si la sortie normale est redirigée.
+        eprintln!("pas sauvegardé (ni fichier, ni dossier, ni lien) : {chemin:?}");
+    }
+    dire(format_args!("sauvegarde {}", b.nom))?;
+    dire(format_args!(
+        "  {} fichiers, {} lus ; {} blocs nouveaux, {} ajoutés ; {} blocs réparés ; {} ignorés",
+        b.fichiers,
+        mio(b.octets),
+        b.blocs_nouveaux,
+        mio(b.octets_nouveaux),
+        b.blocs_repares,
+        b.ignores.len()
+    ))
+}
+
+/// Une ligne par sauvegarde : son nom (la date UTC), sa taille, le dossier d'origine.
+fn lister(saisie: Saisie, depot: &Path) -> Result<(), Erreur> {
+    let depot = ouvrir(saisie, depot)?;
+    let mut illisibles = 0;
+    for nom in depot.sauvegardes()? {
+        let liste = match sauvegarde::lire_liste(&depot, &nom) {
+            Ok(l) => l,
+            // Une sauvegarde abîmée ne cache pas les autres.
+            Err(e) => {
+                eprintln!("{e}");
+                illisibles += 1;
+                continue;
+            }
+        };
+        let (mut fichiers, mut octets) = (0, 0u64);
+        for e in &liste.entrees {
+            if let Genre::Fichier { taille, .. } = e.genre {
+                fichiers += 1;
+                octets = octets.saturating_add(taille);
+            }
+        }
+        let (source, taille) = (&liste.source, mio(octets));
+        dire(format_args!(
+            "{nom}   {fichiers} fichiers, {taille}   {source:?}"
+        ))?;
+    }
+    echouer_si(illisibles, "sauvegarde(s) illisible(s)")
+}
+
+/// Refait un dossier sauvegardé, et nomme chaque fichier qui n'a pas pu l'être.
+fn restaurer(saisie: Saisie, depot: &Path, nom: &str, destination: &Path) -> Result<(), Erreur> {
+    let depot = ouvrir(saisie, depot)?;
+    let nom = match nom {
+        "derniere" => depot
+            .sauvegardes()?
+            .pop()
+            .ok_or_else(|| Erreur::Refus("aucune sauvegarde dans ce dépôt".into()))?,
+        _ => nom.to_string(),
+    };
+    let rates = sauvegarde::restaurer(&depot, &nom, destination)?;
+    for (chemin, raison) in &rates {
+        eprintln!("PAS restauré : {chemin:?} ({raison})");
+    }
+    dire(format_args!("{nom} restaurée dans {destination:?}"))?;
+    echouer_si(rates.len(), "fichier(s) non restauré(s)")
+}
+
+/// Relit tout le dépôt et montre chaque problème.
+fn verifier(saisie: Saisie, depot: &Path) -> Result<(), Erreur> {
+    let v = sauvegarde::verifier(&ouvrir(saisie, depot)?)?;
+    for probleme in &v.problemes {
+        eprintln!("{probleme}");
+    }
+    dire(format_args!(
+        "{} sauvegarde(s), {} blocs relus, {} problème(s) ; {} blocs inutilisés (sans danger)",
+        v.sauvegardes,
+        v.blocs,
+        v.problemes.len(),
+        v.inutilises
+    ))?;
+    echouer_si(v.problemes.len(), "problème(s) dans le dépôt")
+}
+
+/// Une erreur si `nombre` n'est pas nul : le code de sortie doit prévenir un script, pas seulement l'écran.
+fn echouer_si(nombre: usize, quoi: &str) -> Result<(), Erreur> {
+    match nombre {
+        0 => Ok(()),
+        n => Err(Erreur::Refus(format!("{n} {quoi}"))),
+    }
 }
 
 /// Affiche la position et la taille de chaque bloc du fichier. Sert à voir la découpe, rien d'autre.

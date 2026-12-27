@@ -68,7 +68,43 @@ fn le_mot_de_passe_n_est_jamais_accepte_en_argument() {
     }
 }
 
-/// Le seul test avec les vrais réglages d'Argon2id (2 Gio, environ 2 secondes par ouverture).
+/// Le tour complet, avec le vrai programme et ses vrais réglages : créer, sauvegarder, lister, vérifier,
+/// abîmer, restaurer. Six ouvertures du dépôt, donc une dizaine de secondes.
+#[test]
+fn le_tour_complet_avec_les_vrais_reglages() {
+    let d = Dossier::nouveau("tour");
+    std::fs::create_dir(d.0.join("source")).unwrap();
+    std::fs::write(d.0.join("source/a"), "bonjour").unwrap();
+    std::fs::write(d.0.join("source/b"), "salut").unwrap();
+    let lancer = |arguments: &[&str], attendu: i32| {
+        let tous = [&["--mot-de-passe-stdin"], arguments].concat();
+        let r = grenier(&d.0, &tous, &"mot de passe fictif\n".repeat(2));
+        let texte = format!(
+            "{}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert_eq!(r.status.code(), Some(attendu), "{arguments:?} : {texte}");
+        texte
+    };
+    lancer(&["creer", "depot"], 0);
+    let texte = lancer(&["sauvegarder", "depot", "source"], 0);
+    assert!(texte.contains("2 fichiers"), "{texte}");
+    assert!(lancer(&["lister", "depot"], 0).contains("2 fichiers"));
+    assert!(lancer(&["verifier", "depot"], 0).contains("0 problème"));
+    lancer(&["restaurer", "depot", "derniere", "retour"], 0);
+    assert_eq!(std::fs::read(d.0.join("retour/a")).unwrap(), b"bonjour");
+    // Tous les blocs effacés : le programme le dit, et son code de sortie aussi.
+    for prefixe in std::fs::read_dir(d.0.join("depot/blocs")).unwrap() {
+        for bloc in std::fs::read_dir(prefixe.unwrap().path()).unwrap() {
+            std::fs::remove_file(bloc.unwrap().path()).unwrap();
+        }
+    }
+    let texte = lancer(&["restaurer", "depot", "derniere", "retour2"], 2);
+    assert!(texte.contains("PAS restauré : \"a\""), "{texte}");
+}
+
+/// Le seul autre test avec les vrais réglages d'Argon2id (2 Gio, environ 2 secondes par ouverture).
 #[test]
 fn creer_un_depot_avec_les_vrais_reglages() {
     let d = Dossier::nouveau("vrais-reglages");

@@ -6,7 +6,9 @@ pub mod decoupe;
 pub mod depot;
 pub mod disque;
 pub mod erreur;
+pub mod manifeste;
 pub mod saisie;
+pub mod sauvegarde;
 
 #[cfg(test)]
 mod essai;

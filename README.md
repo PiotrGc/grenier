@@ -2,27 +2,62 @@
 
 Une sauvegarde **chiffrée** et **dédupliquée**, écrite à la main en Rust pour comprendre ce que cachent restic et BorgBackup. Projet d'apprentissage, à côté de [coffre](https://github.com/PiotrGc/coffre), mon coffre de secrets.
 
-**État : V0.2.** Il sait créer un dépôt chiffré et y ranger des blocs. Il n'y a pas encore de commande pour sauvegarder un dossier.
+**État : V0.3.** Il sauvegarde un dossier, le restaure et vérifie son dépôt. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
 
-## Essayer
+## Utilisation
 Rust ne tourne que dans un conteneur, rien n'est installé sur le PC.
 ```sh
-scripts/conteneur.sh cargo run --release --quiet -- decouper Cargo.lock
+scripts/conteneur.sh cargo build --release --locked   # donne target/release/grenier
+
+grenier creer depot                        # un dépôt vide ; le mot de passe est demandé deux fois
+grenier sauvegarder depot mes-documents    # ajoute une sauvegarde
+grenier lister depot
+grenier verifier depot                     # relit tout et dit ce qui est abîmé
+grenier restaurer depot derniere retour    # refait le dossier dans « retour », qui ne doit pas exister
 ```
+Code de sortie : 0 tout va bien, 1 commande mal écrite, 2 un problème. Le mot de passe est demandé au terminal. Un script peut l'envoyer sur l'entrée standard (`--mot-de-passe-stdin`), jamais en argument : les arguments sont visibles par tous les comptes du PC.
 
-## La découpe selon le contenu
-Avec des blocs de taille fixe, un octet ajouté au début d'un fichier décale tout : plus aucun bloc n'est déjà connu. grenier regarde les octets eux-mêmes pour décider où finit un bloc (empreinte roulante « Gear »). Après une modification, la découpe retombe vite sur les mêmes blocs qu'avant.
+**Mot de passe perdu, ou fichier `config` perdu : tout est perdu.** Il n'y a pas de porte de secours. Garde une copie de `config` ailleurs : sans le mot de passe, elle ne s'ouvre pas.
 
-Un bloc fait au moins 64 Kio, au plus 1 Mio, et environ 300 Kio en moyenne.
+## Comment ça marche
+```
+depot/
+  config              les clés du dépôt, chiffrées par le mot de passe
+  blocs/ab/ab34…      un bloc chiffré par fichier, rangé sous son empreinte
+  sauvegardes/<date>  la liste chiffrée des fichiers d'une sauvegarde (date UTC)
+  tmp/                les écritures en cours
+```
+1. **Découper.** Avec des blocs de taille fixe, un octet ajouté au début d'un fichier décale tout. grenier choisit la fin d'un bloc en regardant les octets (empreinte roulante « Gear ») : après une modification, la découpe retombe vite sur les mêmes blocs. Un bloc fait 64 Kio à 1 Mio.
+2. **Ranger une seule fois.** Le nom d'un bloc est l'empreinte de son contenu. Même contenu, même nom : il n'est gardé qu'une fois, même entre deux sauvegardes.
+3. **Écrire la liste en dernier.** Tous les blocs sont d'abord sur le disque (`fsync`). Avant la liste, la sauvegarde n'existe pas ; après, elle est complète. Une coupure ne laisse au pire que des blocs en trop.
 
-## Le dépôt de blocs
-Chaque bloc est un fichier rangé sous son empreinte BLAKE2b (`blocs/ab/ab34…`). Le même contenu donne le même nom : il n'est donc gardé qu'une fois.
+## Sécurité
+- **Aucune cryptographie inventée** : XChaCha20-Poly1305, Argon2id et BLAKE2b, par les bibliothèques RustCrypto.
+- **Tout est authentifié** : un bit modifié, un bloc tronqué, échangé avec un autre, ou une sauvegarde renommée sont détectés et dits. Un mauvais contenu n'est jamais restauré.
+- **Un nonce neuf au hasard à chaque écriture** (24 octets).
+- **Trois clés tirées au hasard**, une par usage : chiffrer, nommer, découper. Le mot de passe passe par Argon2id (2 Gio, environ 2 secondes par essai) et ne protège que ces clés.
+- **Le nom d'un bloc ne trahit rien** : son empreinte utilise une clé secrète. Un voleur ne peut pas vérifier si un fichier connu est dans le dépôt en calculant son nom.
+- **Une restauration ne sort pas du dossier choisi** : `..`, chemins absolus et passages par un lien symbolique sont refusés avant la première écriture, et rien n'est jamais écrasé.
+- **Un bloc déjà là est relu avant d'être cru.** S'il est abîmé, la sauvegarde suivante du même contenu le répare.
 
-- **Écriture sûre** : fichier temporaire, `fsync`, `rename`, puis `fsync` du dossier. Après une coupure, un bloc est entier ou absent.
-- **Chiffré et authentifié** : XChaCha20-Poly1305, un nonce neuf au hasard à chaque écriture. Un seul bit modifié, un bloc tronqué ou échangé avec un autre : grenier le voit et le dit.
-- **Le nom d'un bloc ne trahit rien** : l'empreinte utilise une clé secrète. Un voleur ne peut pas vérifier si un fichier connu est dans le dépôt.
-- **Le mot de passe** passe par Argon2id (2 Gio, environ 2 secondes par essai). Il ne protège que les clés du dépôt, tirées au hasard. Il n'est jamais accepté en argument.
-- **Un bloc déjà là est relu avant d'être cru.** S'il est abîmé, il est réécrit, puisqu'on tient le bon contenu.
+## Limites
+**Ce qu'un voleur du dépôt voit quand même :**
+- le nombre de sauvegardes, leurs dates et le volume de données ;
+- **la taille de chaque bloc.** Un fichier de moins de 64 Kio tient dans un seul bloc : sa taille se lit à l'octet près. Pour un gros fichier connu, la suite des tailles peut servir de signature. La clé de découpe gêne cette attaque, sans l'empêcher : deux articles de 2025 ([Alexeev, Percival et Zhang](https://eprint.iacr.org/2025/532), [Truong et autres](https://eprint.iacr.org/2025/558)) retrouvent ce genre de clé chez Borg, Restic et Tarsnap quand l'attaquant connaît une partie des fichiers sauvegardés. Seul un remplissage des blocs cacherait vraiment les tailles, et grenier n'en fait pas.
+
+**Ce que grenier ne peut pas empêcher :**
+- celui qui peut écrire dans le dépôt peut **effacer** une sauvegarde, ou remettre une ancienne copie du dépôt. `verifier` ne voit pas une sauvegarde effacée en entier. Il faut une copie ailleurs ;
+- un programme qui tourne avec mon compte pendant une sauvegarde peut lire les clés en mémoire.
+
+**Ce qui n'est pas gardé :** propriétaire, ACL, attributs étendus, liens physiques (deux copies à la restauration), bits spéciaux (setuid…), date des liens, trous des fichiers creux. Tubes, sockets et périphériques sont signalés, pas sauvegardés.
+
+**Et aussi :**
+- un fichier illisible, ou qui change pendant la lecture, arrête tout : pas de sauvegarde, plutôt qu'une sauvegarde incomplète. Il faut donc arrêter une base de données avant de la sauvegarder ;
+- rien n'est jamais effacé du dépôt : le ménage des vieilles sauvegardes n'existe pas encore ;
+- **la première sauvegarde est lente** : 58 secondes pour 289 Mio (1 940 blocs) sur mon PC, sans doute parce que chaque bloc attend son propre `fsync`. Les suivantes ont pris 3 secondes, presque tout pour Argon2id ;
+- pas de compression, pas de réseau, pas de changement de mot de passe ;
+- deux archives `.tar.gz` presque pareilles n'ont presque aucun bloc commun, la compression mélange tout. Mieux vaut sauvegarder les fichiers eux-mêmes ;
+- la restauration n'attend pas que tout soit sur le disque (`fsync`) : après une coupure, recommence-la.
 
 ## Tests
 ```sh
@@ -30,4 +65,10 @@ scripts/verifier.sh                                   # format, clippy, tests
 scripts/conteneur.sh python3 -I scripts/mutations.py  # casse le code exprès : les tests doivent le voir
 scripts/securite.sh                                   # Gitleaks et Semgrep
 ```
+- **Aller-retour** sur des arborescences au hasard : noms qui ne sont pas de l'UTF-8, liens cassés, droits et dates variés.
+- **Coupure simulée** : le programme est tué à chaque étape d'une sauvegarde. La précédente se restaure toujours à l'identique, la nouvelle est complète ou absente.
+- **Ordre des `fsync`** : tuer un programme ne vide pas la mémoire du noyau, donc l'ordre des gestes est vérifié à part. Aucune vraie coupure de courant n'a été essayée.
+- **Dépôt abîmé octet par octet** : chaque dégât est signalé.
+- **Listes piégées**, chiffrées avec la bonne clé : elles ne sortent pas du dossier choisi.
+
 Les tests n'utilisent que des données inventées, dans un conteneur qui ne voit que ce dépôt.
