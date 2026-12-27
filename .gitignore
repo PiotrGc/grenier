@@ -1,0 +1,7 @@
+# Fichiers produits par la compilation
+/target/
+__pycache__/
+
+# Un vrai dépôt de sauvegarde ne va JAMAIS ici, même chiffré : il permettrait une attaque hors ligne sur le
+# mot de passe. Les tests créent les leurs dans des dossiers temporaires.
+/depot*/

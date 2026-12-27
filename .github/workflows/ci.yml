@@ -1,0 +1,37 @@
+# CI de grenier : à chaque push et pull request, la même vérification qu'en local.
+# Tout tourne dans le conteneur des outils (outils.Dockerfile, image rust épinglée par digest) : la CI teste
+# exactement ce que Piotr teste. Elle ne publie rien.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+# Droits minimaux : la CI lit le code, et n'a besoin d'aucun secret.
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Épinglée par SHA : un tag d'action peut être déplacé, un SHA de commit non.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format, clippy et tests
+        run: scripts/verifier.sh
+      - name: Mutations
+        run: scripts/conteneur.sh python3 -I scripts/mutations.py
+
+  securite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tout l'historique : un secret retiré dans un commit suivant reste visible
+      - name: Gitleaks et Semgrep
+        run: scripts/securite.sh
