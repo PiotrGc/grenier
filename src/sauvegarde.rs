@@ -1,4 +1,4 @@
-//! Sauvegarder un dossier, le restaurer, vérifier le dépôt (V0.3).
+//! Sauvegarder un dossier, le restaurer, vérifier le dépôt (V0.3), faire le ménage (V0.4).
 //! Utilisé par : `main.rs`.
 //!
 //! L'ordre fait la sûreté : tous les blocs d'abord, la liste des fichiers en dernier. Avant la liste, la
@@ -319,6 +319,84 @@ pub fn verifier(depot: &Depot) -> Result<Verification, Erreur> {
     v.inutilises = presents.iter().filter(|p| !utilises.contains(*p)).count();
     v.blocs = lus.len();
     Ok(v)
+}
+
+/// Ce que le ménage a effacé, ou effacerait.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Menage {
+    /// Les sauvegardes gardées, de la plus récente à la plus ancienne.
+    pub gardees: Vec<String>,
+    /// Les sauvegardes en trop, de la plus récente à la plus ancienne.
+    pub effacees: Vec<String>,
+    /// Les blocs que plus aucune sauvegarde gardée n'utilise, restes de coupures compris.
+    pub blocs: usize,
+    /// La place que prennent ces blocs sur le disque.
+    pub octets: u64,
+}
+
+/// Garde les `garder` dernières sauvegardes de CHAQUE dossier d'origine, et efface les autres avec leurs blocs.
+/// Compter par dossier : sinon, un dossier sauvegardé tous les jours ferait effacer la seule copie d'un autre.
+/// `effacer` à `false` : dit ce qui partirait, sans toucher à rien.
+///
+/// La seule fonction qui détruit des données. Tout est donc lu et contrôlé avant le premier effacement :
+///   - une liste illisible arrête tout : on ne sait plus de quels blocs elle a besoin ;
+///   - un bloc absent d'une sauvegarde gardée aussi : une vieille sauvegarde est peut-être la seule bonne.
+///
+/// Puis les listes partent d'abord, les blocs ensuite. Une coupure ne laisse au pire que des blocs en trop,
+/// que le ménage suivant efface.
+/// Prend le `Depot` au lieu de l'emprunter : après un ménage, ce qu'il a en mémoire serait faux.
+pub fn menage(depot: Depot, garder: usize, effacer: bool) -> Result<Menage, Erreur> {
+    if garder == 0 {
+        return Err(Erreur::Refus(
+            "garder 0 sauvegarde effacerait tout le dépôt".into(),
+        ));
+    }
+    if effacer {
+        depot.verrouiller_seul()?;
+    }
+    let mut m = Menage::default();
+    let mut gardees_par_dossier: HashMap<PathBuf, usize> = HashMap::new();
+    let mut utiles: HashSet<Empreinte> = HashSet::new();
+    // De la plus récente à la plus ancienne : les premières vues de chaque dossier sont celles qu'on garde.
+    for nom in depot.sauvegardes()?.into_iter().rev() {
+        let liste = lire_liste(&depot, &nom)?;
+        let deja = gardees_par_dossier.entry(liste.source).or_default();
+        if *deja == garder {
+            m.effacees.push(nom);
+            continue;
+        }
+        *deja += 1;
+        for e in liste.entrees {
+            if let Genre::Fichier { blocs, .. } = e.genre {
+                utiles.extend(blocs);
+            }
+        }
+        m.gardees.push(nom);
+    }
+    let presents = depot.blocs()?;
+    if let Some(id) = utiles.difference(&presents).next() {
+        return Err(Erreur::Abime {
+            quoi: format!("bloc {id}"),
+            raison: "absent, et une sauvegarde à garder en a besoin : rien n'est effacé, lance `verifier`",
+        });
+    }
+    let en_trop: Vec<PathBuf> = presents
+        .difference(&utiles)
+        .map(|id| depot.chemin_du_bloc(id))
+        .collect();
+    m.blocs = en_trop.len();
+    for bloc in &en_trop {
+        let infos = fs::symlink_metadata(bloc).map_err(Erreur::systeme("examiner", bloc))?;
+        m.octets += infos.len();
+    }
+    if !effacer {
+        return Ok(m);
+    }
+    depot.effacer_sauvegardes(&m.effacees)?;
+    for bloc in &en_trop {
+        disque::effacer(bloc)?;
+    }
+    Ok(m)
 }
 
 /// `1798380902` devient `2026-12-27_141502` (heure UTC). Trier ces noms, c'est trier par date.

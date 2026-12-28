@@ -474,6 +474,201 @@ fn une_coupure_ne_perd_jamais_une_sauvegarde() {
     }
 }
 
+/// Un dépôt avec deux sauvegardes de `source` ; seul le lien n'a pas changé entre les deux.
+/// Rend le nom de l'ancienne et de la nouvelle. Le dépôt est refermé : le ménage le veut pour lui seul.
+fn deux_sauvegardes(d: &Dossier) -> (String, String) {
+    let source = d.chemin("source");
+    petit_arbre(&source);
+    let mut depot = neuf(d);
+    let ancienne = sauvegarder(&mut depot, &source).unwrap().nom;
+    fs::write(source.join("a"), "a tout neuf").unwrap();
+    fs::write(source.join("sous/b"), "b tout neuf").unwrap();
+    fs::write(source.join("sous/dossier/c"), "c tout neuf").unwrap();
+    (ancienne, sauvegarder(&mut depot, &source).unwrap().nom)
+}
+
+#[test]
+fn le_menage_garde_les_dernieres_de_chaque_dossier() {
+    let d = Dossier::nouveau();
+    // `autre` n'est sauvegardé qu'une fois, avant tout le reste : c'est sa seule copie.
+    let autre = d.chemin("autre");
+    petit_arbre(&autre);
+    let seule = sauvegarder(&mut neuf(&d), &autre).unwrap().nom;
+    let source = d.chemin("source");
+    fs::create_dir(&source).unwrap();
+    let mut noms = Vec::new();
+    for i in 0..4 {
+        fs::write(source.join("f"), format!("version {i}")).unwrap();
+        // Un contenu commun aux deux dossiers : son bloc sert encore à `autre`.
+        fs::write(source.join("commun"), "premier fichier").unwrap();
+        noms.push(sauvegarder(&mut rouvrir(&d), &source).unwrap().nom);
+    }
+    // À blanc : la même réponse, et rien n'a bougé.
+    let avant = photo(&d.chemin("depot"));
+    let prevu = menage(rouvrir(&d), 2, false).unwrap();
+    assert!(photo(&d.chemin("depot")) == avant);
+    let fait = menage(rouvrir(&d), 2, true).unwrap();
+    assert_eq!(prevu, fait);
+    let attendues = [&noms[3], &noms[2], &seule].map(String::clone);
+    assert_eq!(fait.gardees, attendues);
+    assert_eq!(fait.effacees, [&noms[1], &noms[0]].map(String::clone));
+    // Deux blocs en trop : « version 0 » et « version 1 ». 9 octets chacun, plus le chiffrement.
+    let taille = 9 + crate::crypto::SURCOUT as u64;
+    assert_eq!((fait.blocs, fait.octets), (2, 2 * taille));
+
+    let depot = rouvrir(&d);
+    let v = verifier(&depot).unwrap();
+    assert_eq!(v.problemes, [] as [String; 0]);
+    assert_eq!((v.sauvegardes, v.inutilises), (3, 0));
+    assert_eq!(restaurer(&depot, &seule, &d.chemin("r1")), Ok(vec![]));
+    assert!(photo(&d.chemin("r1")) == photo(&autre));
+    assert_eq!(restaurer(&depot, &noms[3], &d.chemin("r2")), Ok(vec![]));
+    assert!(photo(&d.chemin("r2")) == photo(&source));
+}
+
+#[test]
+fn le_menage_refuse_au_moindre_doute() {
+    let d = Dossier::nouveau();
+    let (ancienne, nouvelle) = deux_sauvegardes(&d);
+    let refuse = |garder, quoi: &str| {
+        let avant = photo(&d.chemin("depot"));
+        assert!(menage(rouvrir(&d), garder, true).is_err(), "{quoi}");
+        assert!(photo(&d.chemin("depot")) == avant, "{quoi}");
+    };
+    refuse(0, "garder zéro sauvegarde");
+    // Une liste illisible, même celle qui allait partir.
+    let liste = d.chemin("depot/sauvegardes").join(&ancienne);
+    let saine = fs::read(&liste).unwrap();
+    fs::write(&liste, &saine[1..]).unwrap();
+    refuse(1, "liste abîmée");
+    fs::write(&liste, &saine).unwrap();
+    // Un bloc de la sauvegarde gardée a disparu.
+    let (b, _) = rouvrir(&d).ranger(b"b tout neuf").unwrap();
+    fs::remove_file(rouvrir(&d).chemin_du_bloc(&b)).unwrap();
+    refuse(1, "bloc absent");
+    rouvrir(&d).ranger(b"b tout neuf").unwrap();
+    // Tout est revenu : le ménage passe.
+    let m = menage(rouvrir(&d), 1, true).unwrap();
+    assert_eq!((m.gardees, m.effacees), (vec![nouvelle], vec![ancienne]));
+}
+
+#[test]
+fn le_menage_ne_touche_pas_aux_fichiers_etrangers() {
+    let d = Dossier::nouveau();
+    deux_sauvegardes(&d);
+    let zeros = "0".repeat(64);
+    // Presque le nom d'un bloc : trop long, en majuscules, ou dans le mauvais dossier.
+    let etrangers = [
+        d.chemin("depot/blocs/00/notes.txt"),
+        d.chemin("depot/blocs/00").join(format!("{zeros}.bak")),
+        d.chemin("depot/blocs/aa").join("AA".repeat(32)),
+        d.chemin("depot/blocs/01").join(&zeros),
+    ];
+    for f in &etrangers {
+        fs::write(f, "à moi").unwrap();
+    }
+    menage(rouvrir(&d), 1, true).unwrap();
+    for f in &etrangers {
+        assert_eq!(fs::read(f).unwrap(), "à moi".as_bytes(), "{f:?}");
+    }
+}
+
+/// Une sauvegarde en cours a déjà rangé des blocs qu'aucune liste ne cite : le ménage les effacerait.
+#[test]
+fn le_menage_veut_le_depot_pour_lui_seul() {
+    let d = Dossier::nouveau();
+    deux_sauvegardes(&d);
+    let mut en_cours = rouvrir(&d);
+    let (id, _) = en_cours.ranger(b"pas encore dans une liste").unwrap();
+    assert!(matches!(
+        menage(rouvrir(&d), 1, true),
+        Err(Erreur::Refus(_))
+    ));
+    assert!(en_cours.lire(&id).is_ok());
+    // À blanc, il ne détruit rien : il n'a pas besoin d'être seul.
+    assert!(menage(rouvrir(&d), 1, false).is_ok());
+    drop(en_cours);
+    // Et pendant un ménage, personne d'autre n'entre.
+    let seul = rouvrir(&d);
+    seul.verrouiller_seul().unwrap();
+    assert!(matches!(
+        Depot::ouvrir(&d.chemin("depot"), MDP),
+        Err(Erreur::Refus(_))
+    ));
+    drop(seul);
+    assert!(menage(rouvrir(&d), 1, true).is_ok());
+}
+
+/// L'ordre qui protège d'une coupure de courant : l'effacement des listes est sur le disque avant qu'un
+/// premier bloc parte.
+#[test]
+fn les_listes_partent_avant_les_blocs() {
+    let d = Dossier::nouveau();
+    let (ancienne, _) = deux_sauvegardes(&d);
+    let depot = rouvrir(&d);
+    GESTES.take();
+    let m = menage(depot, 1, true).unwrap();
+    let gestes = GESTES.take();
+    let dossier = d.chemin("depot/sauvegardes");
+    assert_eq!(
+        gestes[..2],
+        [
+            Geste::Efface(dossier.join(ancienne)),
+            Geste::Synchronise(dossier)
+        ]
+    );
+    let blocs = d.chemin("depot/blocs");
+    let bloc = |g: &Geste| matches!(g, Geste::Efface(p) if p.starts_with(&blocs));
+    assert!(m.blocs == 2 && gestes.len() == 4 && gestes[2..].iter().all(bloc));
+}
+
+/// Le travail du processus qu'on tue. `#[ignore]` : il ne tourne que lancé par le test suivant.
+#[test]
+#[ignore = "lancé par un_menage_coupe_ne_perd_rien"]
+fn enfant_qui_fait_le_menage() {
+    let ici = PathBuf::from(std::env::var("GRENIER_ESSAI_DEPOT").unwrap());
+    menage(Depot::ouvrir(&ici.join("depot"), MDP).unwrap(), 1, true).unwrap();
+}
+
+/// On coupe à chaque instant d'un ménage. À chaque fois : la sauvegarde gardée se restaure à l'identique, et
+/// recommencer finit le travail.
+#[test]
+fn un_menage_coupe_ne_perd_rien() {
+    for n in 1.. {
+        let d = Dossier::nouveau();
+        let (_, nouvelle) = deux_sauvegardes(&d);
+        // Aucun enjeu de sécurité : le test ne fait que se relancer lui-même.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
+        let sortie = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sauvegarde::tests::enfant_qui_fait_le_menage",
+                "--ignored",
+            ])
+            .env("GRENIER_ESSAI_DEPOT", &d.0)
+            .env("GRENIER_ESSAI_ARRET", n.to_string())
+            .output()
+            .unwrap();
+        let depot = rouvrir(&d);
+        let v = verifier(&depot).unwrap();
+        assert_eq!(v.problemes, [] as [String; 0], "arrêt {n}");
+        assert_eq!(restaurer(&depot, &nouvelle, &d.chemin("r")), Ok(vec![]));
+        assert!(photo(&d.chemin("r")) == photo(&d.chemin("source")), "{n}");
+        drop(depot);
+        assert_eq!(
+            menage(rouvrir(&d), 1, true).unwrap().gardees,
+            [nouvelle],
+            "arrêt {n}"
+        );
+        assert_eq!(verifier(&rouvrir(&d)).unwrap().inutilises, 0, "arrêt {n}");
+        if sortie.status.success() {
+            // Une liste, son dossier, deux blocs : quatre instants, tous essayés.
+            assert_eq!(n, 5, "nombre d'instants essayés");
+            return;
+        }
+    }
+}
+
 #[test]
 fn les_dates_lisibles_sont_justes() {
     for (secondes, attendu) in [

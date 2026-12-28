@@ -2,7 +2,7 @@
 
 Une sauvegarde **chiffrée** et **dédupliquée**, écrite à la main en Rust pour comprendre ce que cachent restic et BorgBackup. Projet d'apprentissage, à côté de [coffre](https://github.com/PiotrGc/coffre), mon coffre de secrets.
 
-**État : V0.3.** Il sauvegarde un dossier, le restaure et vérifie son dépôt. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
+**État : V0.4.** Il sauvegarde un dossier, le restaure, vérifie son dépôt et efface les vieilles sauvegardes. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
 
 ## Utilisation
 Rust ne tourne que dans un conteneur, rien n'est installé sur le PC.
@@ -14,6 +14,8 @@ grenier sauvegarder depot mes-documents    # ajoute une sauvegarde
 grenier lister depot
 grenier verifier depot                     # relit tout et dit ce qui est abîmé
 grenier restaurer depot derniere retour    # refait le dossier dans « retour », qui ne doit pas exister
+grenier menage depot 7                     # montre les sauvegardes en trop, sans rien effacer
+grenier menage depot 7 --effacer           # garde les 7 dernières de chaque dossier, efface le reste
 ```
 Code de sortie : 0 tout va bien, 1 commande mal écrite, 2 un problème. Le mot de passe est demandé au terminal. Un script peut l'envoyer sur l'entrée standard (`--mot-de-passe-stdin`), jamais en argument : les arguments sont visibles par tous les comptes du PC.
 
@@ -30,6 +32,7 @@ depot/
 1. **Découper.** Avec des blocs de taille fixe, un octet ajouté au début d'un fichier décale tout. grenier choisit la fin d'un bloc en regardant les octets (empreinte roulante « Gear ») : après une modification, la découpe retombe vite sur les mêmes blocs. Un bloc fait 64 Kio à 1 Mio.
 2. **Ranger une seule fois.** Le nom d'un bloc est l'empreinte de son contenu. Même contenu, même nom : il n'est gardé qu'une fois, même entre deux sauvegardes.
 3. **Écrire la liste en dernier.** Tous les blocs sont d'abord sur le disque (`fsync`). Avant la liste, la sauvegarde n'existe pas ; après, elle est complète. Une coupure ne laisse au pire que des blocs en trop.
+4. **Faire le ménage.** Un bloc sert souvent à plusieurs sauvegardes : on n'efface que ceux qu'aucune sauvegarde gardée n'utilise. Les listes partent d'abord, les blocs ensuite, donc une coupure ne laisse là aussi que des blocs en trop. Une liste illisible ou un bloc manquant, et rien n'est effacé. Un verrou empêche le ménage de croiser une sauvegarde en cours.
 
 ## Sécurité
 - **Aucune cryptographie inventée** : XChaCha20-Poly1305, Argon2id et BLAKE2b, par les bibliothèques RustCrypto.
@@ -53,7 +56,8 @@ depot/
 
 **Et aussi :**
 - un fichier illisible, ou qui change pendant la lecture, arrête tout : pas de sauvegarde, plutôt qu'une sauvegarde incomplète. Il faut donc arrêter une base de données avant de la sauvegarder ;
-- rien n'est jamais effacé du dépôt : le ménage des vieilles sauvegardes n'existe pas encore ;
+- **le ménage est définitif**, et se fie à la date dans le nom des sauvegardes : regarde ce qu'il montre avant d'ajouter `--effacer`, surtout si l'horloge du PC a été déréglée ;
+- le verrou (`flock`) protège les commandes lancées sur le même PC. Un dépôt sur un partage réseau, utilisé par deux machines à la fois, n'est pas prévu ;
 - **la première sauvegarde est lente** : 58 secondes pour 289 Mio (1 940 blocs) sur mon PC, sans doute parce que chaque bloc attend son propre `fsync`. Les suivantes ont pris 3 secondes, presque tout pour Argon2id ;
 - pas de compression, pas de réseau, pas de changement de mot de passe ;
 - deux archives `.tar.gz` presque pareilles n'ont presque aucun bloc commun, la compression mélange tout. Mieux vaut sauvegarder les fichiers eux-mêmes ;
@@ -68,6 +72,7 @@ scripts/securite.sh                                   # Gitleaks et Semgrep
 - **Aller-retour** sur des arborescences au hasard : noms qui ne sont pas de l'UTF-8, liens cassés, droits et dates variés.
 - **Coupure simulée** : le programme est tué à chaque étape d'une sauvegarde. La précédente se restaure toujours à l'identique, la nouvelle est complète ou absente.
 - **Ordre des `fsync`** : tuer un programme ne vide pas la mémoire du noyau, donc l'ordre des gestes est vérifié à part. Aucune vraie coupure de courant n'a été essayée.
+- **Ménage coupé à chaque étape** : les sauvegardes gardées se restaurent à l'identique, et recommencer finit le travail.
 - **Dépôt abîmé octet par octet** : chaque dégât est signalé.
 - **Listes piégées**, chiffrées avec la bonne clé : elles ne sortent pas du dossier choisi.
 

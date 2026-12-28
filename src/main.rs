@@ -29,6 +29,9 @@ commandes :
                        refait le dossier dans <destination>, qui ne doit pas exister
                        (<sauvegarde> : un nom donné par `lister`, ou `derniere`)
   verifier <depot>     relit tout le dépôt et dit ce qui est abîmé
+  menage <depot> <nombre> [--effacer]
+                       garde les <nombre> dernières sauvegardes de chaque dossier d'origine ;
+                       montre ce qui est en trop, et ne l'efface qu'avec --effacer
   decouper <fichier>   montre les blocs d'un fichier, sans rien écrire
   aide                 affiche cette aide
 
@@ -69,6 +72,10 @@ fn main() -> ExitCode {
             Path::new(&arguments[3]),
         ),
         [Some("verifier"), _] => verifier(saisie, Path::new(&arguments[1])),
+        [Some("menage"), _, Some(n)] => menage(saisie, Path::new(&arguments[1]), n, false),
+        [Some("menage"), _, Some(n), Some("--effacer")] => {
+            menage(saisie, Path::new(&arguments[1]), n, true)
+        }
         [Some("decouper"), _] => decouper(Path::new(&arguments[1])),
         _ => {
             eprint!("{AIDE}");
@@ -192,6 +199,35 @@ fn verifier(saisie: Saisie, depot: &Path) -> Result<(), Erreur> {
         v.inutilises
     ))?;
     echouer_si(v.problemes.len(), "problème(s) dans le dépôt")
+}
+
+/// Montre les sauvegardes en trop, et les efface si `effacer`.
+fn menage(saisie: Saisie, depot: &Path, garder: &str, effacer: bool) -> Result<(), Erreur> {
+    // Lu avant de demander le mot de passe : une faute de frappe se voit tout de suite.
+    let garder = garder.parse().map_err(|_| {
+        Erreur::Refus(format!(
+            "{garder:?} n'est pas un nombre de sauvegardes à garder"
+        ))
+    })?;
+    let m = sauvegarde::menage(ouvrir(saisie, depot)?, garder, effacer)?;
+    let verdict = if effacer { "effacée" } else { "en trop" };
+    for nom in &m.gardees {
+        dire(format_args!("gardée    {nom}"))?;
+    }
+    for nom in &m.effacees {
+        dire(format_args!("{verdict}   {nom}"))?;
+    }
+    dire(format_args!(
+        "{} sauvegarde(s) et {} blocs ({}) {}",
+        m.effacees.len(),
+        m.blocs,
+        mio(m.octets),
+        if effacer {
+            "effacés"
+        } else {
+            "en trop ; rien n'est effacé sans --effacer"
+        }
+    ))
 }
 
 /// Une erreur si `nombre` n'est pas nul : le code de sortie doit prévenir un script, pas seulement l'écran.

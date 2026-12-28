@@ -69,6 +69,14 @@ fn ecrire(chemin: &Path, octets: &[u8]) -> Result<(), Erreur> {
     Ok(())
 }
 
+/// Efface un fichier. Sûr contre une coupure seulement après `synchroniser_dossier` sur son dossier.
+pub fn effacer(chemin: &Path) -> Result<(), Erreur> {
+    fs::remove_file(chemin).map_err(Erreur::systeme("effacer", chemin))?;
+    noter(Geste::Efface(chemin.into()));
+    etape();
+    Ok(())
+}
+
 /// Étape 4 : attend que les noms ajoutés dans ce dossier soient sur le disque.
 pub fn synchroniser_dossier(chemin: &Path) -> Result<(), Erreur> {
     let dossier = File::open(chemin).map_err(Erreur::systeme("ouvrir", chemin))?;
@@ -145,6 +153,7 @@ fn etape() {}
 pub enum Geste {
     Synchronise(std::path::PathBuf),
     Renomme(std::path::PathBuf),
+    Efface(std::path::PathBuf),
 }
 
 #[cfg(test)]

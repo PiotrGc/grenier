@@ -7,10 +7,14 @@
 //!   blocs/ab/ab34…   un fichier chiffré par bloc ; `ab` : les deux premiers caractères de son empreinte
 //!   sauvegardes/…    un fichier chiffré par sauvegarde : la liste de ses fichiers (V0.3)
 //!   tmp/             les écritures en cours ; un reste de coupure y est sans danger
+//!
+//! Le dossier du dépôt porte un verrou (`flock`, V0.4) : partagé par toutes les commandes, sauf le ménage, qui
+//! le veut pour lui seul. Sinon, il effacerait les blocs d'une sauvegarde en cours, que sa liste, écrite en
+//! dernier, ne protège pas encore.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::fs::DirBuilder;
+use std::fs::{DirBuilder, File, TryLockError};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +27,18 @@ use crate::erreur::Erreur;
 /// personne ne sait en fabriquer pour BLAKE2b, et le hasard n'y arrivera pas.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Empreinte(pub [u8; 32]);
+
+impl Empreinte {
+    /// L'inverse de l'affichage. `None` si ce n'est pas de l'hexadécimal, ou si c'est trop court. Un nom trop
+    /// long ou en majuscules passe : à l'appelant de comparer (voir `Depot::blocs`).
+    fn depuis_nom(nom: &str) -> Option<Empreinte> {
+        let mut id = [0; 32];
+        for (i, octet) in id.iter_mut().enumerate() {
+            *octet = u8::from_str_radix(nom.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        Some(Empreinte(id))
+    }
+}
 
 impl fmt::Display for Empreinte {
     /// En hexadécimal : deux caractères par octet. C'est aussi le nom du fichier.
@@ -56,6 +72,27 @@ pub struct Depot {
     verifies: HashSet<Empreinte>,
     /// Les sous-dossiers de `blocs/` à synchroniser avant de compter sur leurs blocs.
     a_synchroniser: BTreeSet<u8>,
+    /// Le dossier du dépôt, ouvert pour porter le verrou. Le noyau rend un verrou quand le programme meurt,
+    /// même tué : un dépôt ne reste jamais bloqué.
+    verrou: File,
+}
+
+impl Drop for Depot {
+    /// Rend le verrou tout de suite. Fermer le fichier suffirait, sauf si un autre fil est en train de lancer
+    /// un programme : pendant un instant, l'enfant possède une copie du fichier ouvert, donc du verrou.
+    fn drop(&mut self) {
+        let _ = self.verrou.unlock();
+    }
+}
+
+/// Traduit un verrou refusé.
+fn occupe(racine: &Path, e: TryLockError) -> Erreur {
+    match e {
+        TryLockError::WouldBlock => Erreur::Refus(format!(
+            "{racine:?} est utilisé par une autre commande de grenier : recommence quand elle a fini"
+        )),
+        TryLockError::Error(e) => Erreur::systeme("verrouiller", racine)(e),
+    }
 }
 
 impl Depot {
@@ -91,26 +128,37 @@ impl Depot {
         if let Some(parent) = racine.parent().filter(|p| !p.as_os_str().is_empty()) {
             disque::synchroniser_dossier(parent)?;
         }
-        Ok(Depot::avec(racine, cles))
+        Depot::avec(racine, cles)
     }
 
     /// Ouvre un dépôt existant. Erreurs : `Refus` (pas un dépôt), `Abime`, `MotDePasse`.
     pub fn ouvrir(racine: &Path, mot_de_passe: &[u8]) -> Result<Depot, Erreur> {
         let config = disque::lire(&racine.join("config"), crypto::TAILLE_CONFIG as u64)?
             .ok_or_else(|| Erreur::Refus(format!("pas de dépôt grenier dans {racine:?}")))?;
-        Ok(Depot::avec(
-            racine,
-            crypto::ouvrir_config(mot_de_passe, &config)?,
-        ))
+        Depot::avec(racine, crypto::ouvrir_config(mot_de_passe, &config)?)
     }
 
-    fn avec(racine: &Path, cles: Cles) -> Depot {
-        Depot {
+    /// Prend le verrou partagé. Refusé pendant un ménage.
+    fn avec(racine: &Path, cles: Cles) -> Result<Depot, Erreur> {
+        let verrou = File::open(racine).map_err(Erreur::systeme("ouvrir", racine))?;
+        verrou.try_lock_shared().map_err(|e| occupe(racine, e))?;
+        Ok(Depot {
             racine: racine.into(),
             cles,
             verifies: HashSet::new(),
             a_synchroniser: BTreeSet::new(),
-        }
+            verrou,
+        })
+    }
+
+    /// Prend le dépôt pour soi seul, sans attendre : refusé si une autre commande s'en sert.
+    /// Après un refus, ce `Depot` n'a plus de verrou du tout : il ne doit plus servir.
+    pub fn verrouiller_seul(&self) -> Result<(), Erreur> {
+        // Rendu d'abord : la bibliothèque standard ne garantit rien si on demande un verrou en en tenant un.
+        self.verrou
+            .unlock()
+            .map_err(Erreur::systeme("déverrouiller", &self.racine))?;
+        self.verrou.try_lock().map_err(|e| occupe(&self.racine, e))
     }
 
     /// Le dossier du dépôt.
@@ -235,6 +283,26 @@ impl Depot {
             tous.extend(fichiers(&dossier)?);
         }
         Ok(tous)
+    }
+
+    /// Les blocs présents. Un fichier étranger, dont le nom ou la place n'est pas celle d'un bloc, n'y est
+    /// pas : le ménage n'efface que ce que grenier a écrit.
+    pub fn blocs(&self) -> Result<HashSet<Empreinte>, Erreur> {
+        let connu = |p: &PathBuf| {
+            let id = Empreinte::depuis_nom(p.file_name()?.to_str()?)?;
+            (self.chemin_du_bloc(&id) == *p).then_some(id)
+        };
+        Ok(self.fichiers_de_blocs()?.iter().filter_map(connu).collect())
+    }
+
+    /// Efface des sauvegardes (leurs listes, pas leurs blocs), et attend que ce soit sur le disque : ensuite,
+    /// aucune coupure ne peut faire revenir une liste dont les blocs sont partis.
+    /// Les noms doivent avoir été acceptés par `lire_sauvegarde`.
+    pub fn effacer_sauvegardes(&self, noms: &[String]) -> Result<(), Erreur> {
+        for nom in noms {
+            disque::effacer(&self.racine.join("sauvegardes").join(nom))?;
+        }
+        disque::synchroniser_dossier(&self.racine.join("sauvegardes"))
     }
 }
 
