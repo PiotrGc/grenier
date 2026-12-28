@@ -32,6 +32,7 @@ commandes :
   menage <depot> <nombre> [--effacer]
                        garde les <nombre> dernières sauvegardes de chaque dossier d'origine ;
                        montre ce qui est en trop, et ne l'efface qu'avec --effacer
+  mot-de-passe <depot> change le mot de passe (l'ancien est demandé d'abord, puis le nouveau deux fois)
   decouper <fichier>   montre les blocs d'un fichier, sans rien écrire
   aide                 affiche cette aide
 
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
         [Some("menage"), _, Some(n), Some("--effacer")] => {
             menage(saisie, Path::new(&arguments[1]), n, true)
         }
+        [Some("mot-de-passe"), _] => changer_mot_de_passe(saisie, Path::new(&arguments[1])),
         [Some("decouper"), _] => decouper(Path::new(&arguments[1])),
         _ => {
             eprint!("{AIDE}");
@@ -227,6 +229,16 @@ fn menage(saisie: Saisie, depot: &Path, garder: &str, effacer: bool) -> Result<(
         } else {
             "en trop ; rien n'est effacé sans --effacer"
         }
+    ))
+}
+
+/// Change le mot de passe. L'ancien est vérifié avant de demander le nouveau.
+fn changer_mot_de_passe(saisie: Saisie, chemin: &Path) -> Result<(), Erreur> {
+    let depot = ouvrir(saisie, chemin)?;
+    let nouveau = saisie::nouveau_mot_de_passe(saisie)?;
+    depot.changer_mot_de_passe(&nouveau, &crypto::PARAMETRES)?;
+    dire(format_args!(
+        "mot de passe changé. Une ancienne copie de `config` s'ouvre toujours avec l'ancien : remplace-la"
     ))
 }
 

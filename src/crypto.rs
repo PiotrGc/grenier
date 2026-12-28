@@ -177,6 +177,17 @@ pub fn creer_config(
     parametres: &Parametres,
 ) -> Result<(Cles, Vec<u8>), Erreur> {
     let cles = Cles::neuves()?;
+    let config = sceller_config(&cles, mot_de_passe, parametres)?;
+    Ok((cles, config))
+}
+
+/// Le contenu d'un fichier `config` qui protège `cles` par ce mot de passe. Le sel est neuf à chaque appel : sert
+/// à créer un dépôt, et à changer son mot de passe sans toucher à ses clés, donc sans réécrire un seul bloc.
+pub fn sceller_config(
+    cles: &Cles,
+    mot_de_passe: &[u8],
+    parametres: &Parametres,
+) -> Result<Vec<u8>, Erreur> {
     let mut config = SIGNATURE.to_vec();
     for reglage in [parametres.m, parametres.t, parametres.p] {
         config.extend_from_slice(&reglage.to_le_bytes());
@@ -187,7 +198,7 @@ pub fn creer_config(
     // La partie en clair sert de contexte : modifier un réglage ou le sel empêche aussi l'ouverture.
     let scelle = sceller(&cle, &config, &cles.0)?;
     config.extend_from_slice(&scelle);
-    Ok((cles, config))
+    Ok(config)
 }
 
 /// Retrouve les clés du dépôt depuis son fichier `config`.

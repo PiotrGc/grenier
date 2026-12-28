@@ -69,7 +69,7 @@ fn le_mot_de_passe_n_est_jamais_accepte_en_argument() {
 }
 
 /// Le tour complet, avec le vrai programme et ses vrais réglages : créer, sauvegarder, lister, vérifier,
-/// abîmer, restaurer. Six ouvertures du dépôt, donc une dizaine de secondes.
+/// abîmer, restaurer, changer le mot de passe. Neuf calculs d'Argon2id, donc une vingtaine de secondes.
 #[test]
 fn le_tour_complet_avec_les_vrais_reglages() {
     let d = Dossier::nouveau("tour");
@@ -102,6 +102,14 @@ fn le_tour_complet_avec_les_vrais_reglages() {
     }
     let texte = lancer(&["restaurer", "depot", "derniere", "retour2"], 2);
     assert!(texte.contains("PAS restauré : \"a\""), "{texte}");
+    // Le nouveau mot de passe est protégé par les vrais réglages lui aussi, et l'ancien n'ouvre plus.
+    let changer = ["--mot-de-passe-stdin", "mot-de-passe", "depot"];
+    let saisie = format!("mot de passe fictif\n{}", "le nouveau, fictif\n".repeat(2));
+    let r = grenier(&d.0, &changer, &saisie);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let config = std::fs::read(d.0.join("depot/config")).unwrap();
+    assert_eq!(config[8..12], (2u32 * 1024 * 1024).to_le_bytes());
+    assert!(lancer(&["lister", "depot"], 2).contains("mot de passe"));
 }
 
 /// Le seul autre test avec les vrais réglages d'Argon2id (2 Gio, environ 2 secondes par ouverture).

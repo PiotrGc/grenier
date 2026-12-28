@@ -107,6 +107,10 @@ MUTATIONS = [
     ("src/depot.rs", 'disque::synchroniser_dossier(&self.racine.join("sauvegardes"))', "Ok(())", "les_listes_partent_avant_les_blocs"),
     ("src/depot.rs", "self.verrou.try_lock()", "self.verrou.try_lock_shared()", "le_menage_veut_le_depot_pour_lui_seul"),
     ("src/depot.rs", "verrou.try_lock_shared().map_err(|e| occupe(racine, e))?;", "", "le_menage_veut_le_depot_pour_lui_seul"),
+    # le changement de mot de passe (V0.6)
+    ("src/depot.rs", "        self.verrouiller_seul()?;", "        let _ = Depot::verrouiller_seul;", "changer_de_mot_de_passe_attend_les_autres_commandes"),
+    ("src/depot.rs", "crypto::sceller_config(&self.cles, nouveau, parametres)?;", "crypto::creer_config(nouveau, parametres)?.1;", "changer_de_mot_de_passe_garde_les_blocs_et_ferme_l_ancien"),
+    ("src/depot.rs", "disque::synchroniser_dossier(&self.racine)\n", "Ok(())\n", "changer_de_mot_de_passe_garde_les_blocs_et_ferme_l_ancien"),
     # saisie.rs (V0.2)
     ("src/saisie.rs", "if nombre_de_caracteres(&premier) < MOT_DE_PASSE_MIN {", "if false {", "creer_refuse_les_mauvaises_saisies"),
     ("src/saisie.rs", "if *premier != *second {", "if false {", "creer_refuse_les_mauvaises_saisies"),

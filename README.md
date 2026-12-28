@@ -2,7 +2,7 @@
 
 Une sauvegarde **chiffrée** et **dédupliquée**, écrite à la main en Rust pour comprendre ce que cachent restic et BorgBackup. Projet d'apprentissage, à côté de [coffre](https://github.com/PiotrGc/coffre), mon coffre de secrets.
 
-**État : V0.4.** Il sauvegarde un dossier, le restaure, vérifie son dépôt et efface les vieilles sauvegardes. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
+**État : V0.6.** Il sauvegarde un dossier, le restaure, vérifie son dépôt, efface les vieilles sauvegardes et change de mot de passe. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
 
 ## Utilisation
 Rust ne tourne que dans un conteneur, rien n'est installé sur le PC.
@@ -16,6 +16,7 @@ grenier verifier depot                     # relit tout et dit ce qui est abîm�
 grenier restaurer depot derniere retour    # refait le dossier dans « retour », qui ne doit pas exister
 grenier menage depot 7                     # montre les sauvegardes en trop, sans rien effacer
 grenier menage depot 7 --effacer           # garde les 7 dernières de chaque dossier, efface le reste
+grenier mot-de-passe depot                 # change le mot de passe, sans réécrire les blocs
 ```
 Code de sortie : 0 tout va bien, 1 commande mal écrite, 2 un problème. Le mot de passe est demandé au terminal. Un script peut l'envoyer sur l'entrée standard (`--mot-de-passe-stdin`), jamais en argument : les arguments sont visibles par tous les comptes du PC.
 
@@ -59,7 +60,8 @@ depot/
 - **le ménage est définitif**, et se fie à la date dans le nom des sauvegardes : regarde ce qu'il montre avant d'ajouter `--effacer`, surtout si l'horloge du PC a été déréglée ;
 - le verrou (`flock`) protège les commandes lancées sur le même PC. Un dépôt sur un partage réseau, utilisé par deux machines à la fois, n'est pas prévu ;
 - **la première sauvegarde est lente** : 58 secondes pour 289 Mio (1 940 blocs) sur mon PC, sans doute parce que chaque bloc attend son propre `fsync`. Les suivantes ont pris 3 secondes, presque tout pour Argon2id ;
-- pas de compression, pas de réseau, pas de changement de mot de passe ;
+- **changer le mot de passe ne change pas les clés du dépôt.** Une ancienne copie de `config` s'ouvre toujours avec l'ancien mot de passe : remplace tes copies. Si un voleur a déjà une copie du dépôt et l'ancien mot de passe, il faut un dépôt neuf ;
+- pas de compression, pas de réseau ;
 - deux archives `.tar.gz` presque pareilles n'ont presque aucun bloc commun, la compression mélange tout. Mieux vaut sauvegarder les fichiers eux-mêmes ;
 - la restauration n'attend pas que tout soit sur le disque (`fsync`) : après une coupure, recommence-la.
 
@@ -73,6 +75,7 @@ scripts/securite.sh                                   # Gitleaks et Semgrep
 - **Coupure simulée** : le programme est tué à chaque étape d'une sauvegarde. La précédente se restaure toujours à l'identique, la nouvelle est complète ou absente.
 - **Ordre des `fsync`** : tuer un programme ne vide pas la mémoire du noyau, donc l'ordre des gestes est vérifié à part. Aucune vraie coupure de courant n'a été essayée.
 - **Ménage coupé à chaque étape** : les sauvegardes gardées se restaurent à l'identique, et recommencer finit le travail.
+- **Changement de mot de passe coupé à chaque étape** : un des deux mots de passe ouvre toujours le dépôt, jamais aucun.
 - **Dépôt abîmé octet par octet** : chaque dégât est signalé.
 - **Listes piégées**, chiffrées avec la bonne clé : elles ne sortent pas du dossier choisi.
 

@@ -161,6 +161,22 @@ impl Depot {
         self.verrou.try_lock().map_err(|e| occupe(&self.racine, e))
     }
 
+    /// Change le mot de passe : les mêmes clés, scellées dans un nouveau `config`. Aucun bloc n'est réécrit.
+    /// Après une coupure, `config` est l'ancien entier ou le nouveau entier : un des deux mots de passe ouvre.
+    /// Le verrou exclusif empêche deux changements à la fois. Prend `self` : après un refus, le dépôt n'a plus
+    /// de verrou et ne doit plus servir.
+    pub fn changer_mot_de_passe(
+        self,
+        nouveau: &[u8],
+        parametres: &Parametres,
+    ) -> Result<(), Erreur> {
+        self.verrouiller_seul()?;
+        let config = crypto::sceller_config(&self.cles, nouveau, parametres)?;
+        let tmp = self.racine.join("tmp");
+        disque::deposer(&tmp, &self.racine.join("config"), &config)?;
+        disque::synchroniser_dossier(&self.racine)
+    }
+
     /// Le dossier du dépôt.
     pub fn racine(&self) -> &Path {
         &self.racine
@@ -461,6 +477,83 @@ mod tests {
             Depot::ouvrir(&d.chemin("depot"), MDP),
             Err(Erreur::Refus(_))
         ));
+    }
+
+    #[test]
+    fn changer_de_mot_de_passe_garde_les_blocs_et_ferme_l_ancien() {
+        let d = Dossier::nouveau();
+        let chemin = d.chemin("depot/config");
+        let mut depot = neuf(&d);
+        let (id, _) = depot.ranger(b"bonjour").unwrap();
+        let avant = fs::read(&chemin).unwrap();
+        GESTES.take();
+        depot
+            .changer_mot_de_passe(b"un tout nouveau", &crypto::ESSAI)
+            .unwrap();
+        // Le nom du nouveau `config` est sur le disque avant de dire que c'est fait, et rien d'autre n'a bougé.
+        let gestes = GESTES.take();
+        assert_eq!(
+            gestes[1..],
+            [
+                Geste::Renomme(chemin.clone()),
+                Geste::Synchronise(d.chemin("depot"))
+            ]
+        );
+        let refus = Depot::ouvrir(&d.chemin("depot"), MDP).unwrap_err();
+        assert_eq!(refus, Erreur::MotDePasse);
+        let depot = Depot::ouvrir(&d.chemin("depot"), b"un tout nouveau").unwrap();
+        assert_eq!(depot.lire(&id).unwrap(), b"bonjour");
+        // Un sel neuf : deux `config` du même dépôt ne se ressemblent pas.
+        assert_ne!(avant[20..36], fs::read(&chemin).unwrap()[20..36]);
+    }
+
+    #[test]
+    fn changer_de_mot_de_passe_attend_les_autres_commandes() {
+        let d = Dossier::nouveau();
+        let depot = neuf(&d);
+        let autre = rouvrir(&d);
+        let r = depot.changer_mot_de_passe(b"un tout nouveau", &crypto::ESSAI);
+        assert!(matches!(r, Err(Erreur::Refus(_))), "{r:?}");
+        drop(autre);
+        rouvrir(&d); // l'ancien mot de passe ouvre toujours : rien n'a changé
+    }
+
+    /// Le travail du processus qu'on tue. `#[ignore]` : il ne tourne que lancé par le test suivant.
+    #[test]
+    #[ignore = "lancé par une_coupure_pendant_le_changement_laisse_un_mot_de_passe"]
+    fn enfant_qui_change_le_mot_de_passe() {
+        let chemin = std::env::var("GRENIER_ESSAI_DEPOT").unwrap();
+        Depot::ouvrir(Path::new(&chemin), MDP)
+            .unwrap()
+            .changer_mot_de_passe(b"un tout nouveau", &crypto::ESSAI)
+            .unwrap();
+    }
+
+    #[test]
+    fn une_coupure_pendant_le_changement_laisse_un_mot_de_passe() {
+        for n in 1.. {
+            let d = Dossier::nouveau();
+            let (id, _) = neuf(&d).ranger(b"bonjour").unwrap();
+            // nosemgrep: rust.lang.security.current-exe.current-exe
+            let sortie = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "depot::tests::enfant_qui_change_le_mot_de_passe",
+                    "--ignored",
+                ])
+                .env("GRENIER_ESSAI_DEPOT", d.chemin("depot"))
+                .env("GRENIER_ESSAI_ARRET", n.to_string())
+                .output()
+                .unwrap();
+            let ouvrir = |mdp: &[u8]| Depot::ouvrir(&d.chemin("depot"), mdp);
+            let (ancien, nouveau) = (ouvrir(MDP), ouvrir(b"un tout nouveau"));
+            assert!(ancien.is_ok() != nouveau.is_ok(), "arrêt {n}");
+            assert_eq!(ancien.or(nouveau).unwrap().lire(&id).unwrap(), b"bonjour");
+            if sortie.status.success() {
+                assert_eq!(n, 7, "nombre d'instants essayés");
+                return;
+            }
+        }
     }
 
     #[test]
