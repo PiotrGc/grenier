@@ -330,6 +330,8 @@ pub struct Menage {
     pub effacees: Vec<String>,
     /// Les blocs que plus aucune sauvegarde gardée n'utilise, restes de coupures compris.
     pub blocs: usize,
+    /// Les écritures coupées restées dans `tmp/`.
+    pub restes: usize,
     /// La place que prennent ces blocs sur le disque.
     pub octets: u64,
 }
@@ -340,7 +342,8 @@ pub struct Menage {
 ///
 /// La seule fonction qui détruit des données. Tout est donc lu et contrôlé avant le premier effacement :
 ///   - une liste illisible arrête tout : on ne sait plus de quels blocs elle a besoin ;
-///   - un bloc absent d'une sauvegarde gardée aussi : une vieille sauvegarde est peut-être la seule bonne.
+///   - un bloc absent ou abîmé aussi, d'où la relecture complète : si la sauvegarde gardée est abîmée, la
+///     vieille est peut-être la seule bonne.
 ///
 /// Puis les listes partent d'abord, les blocs ensuite. Une coupure ne laisse au pire que des blocs en trop,
 /// que le ménage suivant efface.
@@ -353,6 +356,13 @@ pub fn menage(depot: Depot, garder: usize, effacer: bool) -> Result<Menage, Erre
     }
     if effacer {
         depot.verrouiller_seul()?;
+    }
+    let v = verifier(&depot)?;
+    if let Some(premier) = v.problemes.first() {
+        return Err(Erreur::Refus(format!(
+            "rien n'est effacé, {} problème(s) dans le dépôt (lance `verifier`) : {premier}",
+            v.problemes.len()
+        )));
     }
     let mut m = Menage::default();
     let mut gardees_par_dossier: HashMap<PathBuf, usize> = HashMap::new();
@@ -373,14 +383,9 @@ pub fn menage(depot: Depot, garder: usize, effacer: bool) -> Result<Menage, Erre
         }
         m.gardees.push(nom);
     }
-    let presents = depot.blocs()?;
-    if let Some(id) = utiles.difference(&presents).next() {
-        return Err(Erreur::Abime {
-            quoi: format!("bloc {id}"),
-            raison: "absent, et une sauvegarde à garder en a besoin : rien n'est effacé, lance `verifier`",
-        });
-    }
-    let en_trop: Vec<PathBuf> = presents
+    m.restes = depot.restes()?.len();
+    let en_trop: Vec<PathBuf> = depot
+        .blocs()?
         .difference(&utiles)
         .map(|id| depot.chemin_du_bloc(id))
         .collect();
@@ -396,6 +401,7 @@ pub fn menage(depot: Depot, garder: usize, effacer: bool) -> Result<Menage, Erre
     for bloc in &en_trop {
         disque::effacer(bloc)?;
     }
+    depot.effacer_restes()?;
     Ok(m)
 }
 

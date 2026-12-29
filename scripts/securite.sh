@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cherche des secrets oubliés (Gitleaks, dans tout l'historique) et des erreurs connues (Semgrep).
-# Utilisé par : Piotr et Claude avant chaque push, et la CI. Le dépôt est monté en lecture seule.
+# Utilisé par : Piotr avant chaque push, et la CI. Le dépôt est monté en lecture seule.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

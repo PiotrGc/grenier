@@ -171,7 +171,11 @@ impl Depot {
         parametres: &Parametres,
     ) -> Result<(), Erreur> {
         self.verrouiller_seul()?;
+        // Un changement coupé a pu laisser dans `tmp/` un `config` complet, ouvert par un mot de passe abandonné.
+        self.effacer_restes()?;
         let config = crypto::sceller_config(&self.cles, nouveau, parametres)?;
+        // Essayé AVANT de remplacer l'ancien : un `config` qui ne s'ouvre pas ferait perdre tout le dépôt.
+        crypto::ouvrir_config(nouveau, &config)?;
         let tmp = self.racine.join("tmp");
         disque::deposer(&tmp, &self.racine.join("config"), &config)?;
         disque::synchroniser_dossier(&self.racine)
@@ -309,6 +313,26 @@ impl Depot {
             (self.chemin_du_bloc(&id) == *p).then_some(id)
         };
         Ok(self.fichiers_de_blocs()?.iter().filter_map(connu).collect())
+    }
+
+    /// Les écritures coupées restées dans `tmp/` : 32 caractères hexadécimaux, le nom que leur donne `deposer`.
+    /// Pendant une sauvegarde, ce sont peut-être des écritures EN COURS.
+    pub fn restes(&self) -> Result<Vec<PathBuf>, Erreur> {
+        let mut restes = fichiers(&self.racine.join("tmp"))?;
+        restes.retain(|p| {
+            let nom = p.file_name().unwrap_or_default().as_encoded_bytes();
+            nom.len() == 32 && nom.iter().all(u8::is_ascii_hexdigit)
+        });
+        Ok(restes)
+    }
+
+    /// Efface ces restes, et attend que ce soit sur le disque. Seulement avec le dépôt pour soi seul
+    /// (`verrouiller_seul`).
+    pub fn effacer_restes(&self) -> Result<(), Erreur> {
+        for reste in self.restes()? {
+            disque::effacer(&reste)?;
+        }
+        disque::synchroniser_dossier(&self.racine.join("tmp"))
     }
 
     /// Efface des sauvegardes (leurs listes, pas leurs blocs), et attend que ce soit sur le disque : ensuite,
@@ -493,7 +517,7 @@ mod tests {
         // Le nom du nouveau `config` est sur le disque avant de dire que c'est fait, et rien d'autre n'a bougé.
         let gestes = GESTES.take();
         assert_eq!(
-            gestes[1..],
+            gestes[2..],
             [
                 Geste::Renomme(chemin.clone()),
                 Geste::Synchronise(d.chemin("depot"))
@@ -550,10 +574,25 @@ mod tests {
             assert!(ancien.is_ok() != nouveau.is_ok(), "arrêt {n}");
             assert_eq!(ancien.or(nouveau).unwrap().lire(&id).unwrap(), b"bonjour");
             if sortie.status.success() {
-                assert_eq!(n, 7, "nombre d'instants essayés");
+                assert_eq!(n, 8, "nombre d'instants essayés");
                 return;
             }
         }
+    }
+
+    /// Un changement coupé laisse dans `tmp/` un `config` complet, qui ouvre le dépôt avec le mot de passe
+    /// abandonné. Le changement suivant doit l'effacer : après lui, un seul mot de passe ouvre.
+    #[test]
+    fn un_changement_coupe_ne_laisse_pas_de_second_mot_de_passe() {
+        let d = Dossier::nouveau();
+        let depot = neuf(&d);
+        let abandonne = crypto::sceller_config(&depot.cles, b"abandonne", &crypto::ESSAI).unwrap();
+        let reste = d.chemin("depot/tmp").join("0a".repeat(16));
+        fs::write(&reste, abandonne).unwrap();
+        depot
+            .changer_mot_de_passe(b"un tout nouveau", &crypto::ESSAI)
+            .unwrap();
+        assert!(!reste.exists());
     }
 
     #[test]

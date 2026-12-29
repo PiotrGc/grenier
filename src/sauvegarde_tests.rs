@@ -547,9 +547,35 @@ fn le_menage_refuse_au_moindre_doute() {
     fs::remove_file(rouvrir(&d).chemin_du_bloc(&b)).unwrap();
     refuse(1, "bloc absent");
     rouvrir(&d).ranger(b"b tout neuf").unwrap();
+    // Présent mais abîmé, dans la sauvegarde gardée : l'ancienne est peut-être la seule bonne.
+    let bloc = rouvrir(&d).chemin_du_bloc(&b);
+    let sain = fs::read(&bloc).unwrap();
+    fs::write(&bloc, &sain[1..]).unwrap();
+    refuse(1, "bloc abîmé");
+    fs::write(&bloc, &sain).unwrap();
+    // Un fichier étranger parmi les listes.
+    let etranger = d.chemin("depot/sauvegardes/.directory");
+    fs::write(&etranger, "").unwrap();
+    refuse(1, "fichier étranger");
+    fs::remove_file(&etranger).unwrap();
     // Tout est revenu : le ménage passe.
     let m = menage(rouvrir(&d), 1, true).unwrap();
     assert_eq!((m.gardees, m.effacees), (vec![nouvelle], vec![ancienne]));
+}
+
+/// Une écriture coupée laisse un temporaire : le ménage, seul dans le dépôt, sait que plus personne ne l'écrit.
+#[test]
+fn le_menage_efface_les_restes_d_ecritures_coupees() {
+    let d = Dossier::nouveau();
+    deux_sauvegardes(&d);
+    let reste = d.chemin("depot/tmp").join("0a".repeat(16));
+    let etranger = d.chemin("depot/tmp/notes.txt");
+    fs::write(&reste, "moitié de bloc").unwrap();
+    fs::write(&etranger, "à moi").unwrap();
+    assert_eq!(menage(rouvrir(&d), 1, false).unwrap().restes, 1);
+    assert!(reste.exists());
+    assert_eq!(menage(rouvrir(&d), 1, true).unwrap().restes, 1);
+    assert!(!reste.exists() && etranger.exists());
 }
 
 #[test]
@@ -619,7 +645,7 @@ fn les_listes_partent_avant_les_blocs() {
     );
     let blocs = d.chemin("depot/blocs");
     let bloc = |g: &Geste| matches!(g, Geste::Efface(p) if p.starts_with(&blocs));
-    assert!(m.blocs == 2 && gestes.len() == 4 && gestes[2..].iter().all(bloc));
+    assert!(m.blocs == 2 && gestes.len() == 5 && gestes[2..4].iter().all(bloc));
 }
 
 /// Le travail du processus qu'on tue. `#[ignore]` : il ne tourne que lancé par le test suivant.
@@ -662,8 +688,8 @@ fn un_menage_coupe_ne_perd_rien() {
         );
         assert_eq!(verifier(&rouvrir(&d)).unwrap().inutilises, 0, "arrêt {n}");
         if sortie.status.success() {
-            // Une liste, son dossier, deux blocs : quatre instants, tous essayés.
-            assert_eq!(n, 5, "nombre d'instants essayés");
+            // Une liste, son dossier, deux blocs, `tmp/` : cinq instants, tous essayés.
+            assert_eq!(n, 6, "nombre d'instants essayés");
             return;
         }
     }

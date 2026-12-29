@@ -1,6 +1,6 @@
 """Tests de mutation à la main : on casse volontairement une ligne du code, et les tests doivent échouer.
 
-Utilisé par : Piotr et Claude, à la validation de chaque version, DANS le conteneur des outils :
+Utilisé par : Piotr, à la validation de chaque version, DANS le conteneur des outils :
     scripts/conteneur.sh python3 -I scripts/mutations.py
 Ne modifie jamais le vrai code : tout se passe dans des copies temporaires.
 
@@ -101,13 +101,17 @@ MUTATIONS = [
     ("src/sauvegarde.rs", "gardees_par_dossier.entry(liste.source)", "gardees_par_dossier.entry(PathBuf::new())", "le_menage_garde_les_dernieres_de_chaque_dossier"),
     ("src/sauvegarde.rs", "if *deja == garder {", "if *deja > garder {", "le_menage_garde_les_dernieres_de_chaque_dossier"),
     ("src/sauvegarde.rs", "utiles.extend(blocs);", "drop(blocs);", "le_menage_garde_les_dernieres_de_chaque_dossier"),
-    ("src/sauvegarde.rs", "if let Some(id) = utiles.difference(&presents).next() {", "if let Some(id) = utiles.difference(&utiles).next() {", "le_menage_refuse_au_moindre_doute"),
+    ("src/sauvegarde.rs", "if let Some(premier) = v.problemes.first() {", "if let Some(premier) = v.problemes.first().filter(|_| false) {", "le_menage_refuse_au_moindre_doute"),
+    ("src/sauvegarde.rs", "    depot.effacer_restes()?;", "", "le_menage_efface_les_restes_d_ecritures_coupees"),
+    ("src/depot.rs", "nom.len() == 32 && nom", "nom.len() < 33 || nom", "le_menage_efface_les_restes_d_ecritures_coupees"),
+    ("src/depot.rs", 'disque::synchroniser_dossier(&self.racine.join("tmp"))', "Ok(())", "les_listes_partent_avant_les_blocs"),
     ("src/sauvegarde.rs", "if !effacer {", "if false {", "le_menage_garde_les_dernieres_de_chaque_dossier"),
     ("src/depot.rs", "(self.chemin_du_bloc(&id) == *p).then_some(id)", "Some(id)", "le_menage_ne_touche_pas_aux_fichiers_etrangers"),
     ("src/depot.rs", 'disque::synchroniser_dossier(&self.racine.join("sauvegardes"))', "Ok(())", "les_listes_partent_avant_les_blocs"),
     ("src/depot.rs", "self.verrou.try_lock()", "self.verrou.try_lock_shared()", "le_menage_veut_le_depot_pour_lui_seul"),
     ("src/depot.rs", "verrou.try_lock_shared().map_err(|e| occupe(racine, e))?;", "", "le_menage_veut_le_depot_pour_lui_seul"),
     # le changement de mot de passe (V0.6)
+    ("src/depot.rs", "        self.effacer_restes()?;", "", "un_changement_coupe_ne_laisse_pas_de_second_mot_de_passe"),
     ("src/depot.rs", "        self.verrouiller_seul()?;", "        let _ = Depot::verrouiller_seul;", "changer_de_mot_de_passe_attend_les_autres_commandes"),
     ("src/depot.rs", "crypto::sceller_config(&self.cles, nouveau, parametres)?;", "crypto::creer_config(nouveau, parametres)?.1;", "changer_de_mot_de_passe_garde_les_blocs_et_ferme_l_ancien"),
     ("src/depot.rs", "disque::synchroniser_dossier(&self.racine)\n", "Ok(())\n", "changer_de_mot_de_passe_garde_les_blocs_et_ferme_l_ancien"),

@@ -220,10 +220,11 @@ fn menage(saisie: Saisie, depot: &Path, garder: &str, effacer: bool) -> Result<(
         dire(format_args!("{verdict}   {nom}"))?;
     }
     dire(format_args!(
-        "{} sauvegarde(s) et {} blocs ({}) {}",
+        "{} sauvegarde(s), {} blocs ({}) et {} reste(s) d'écritures coupées {}",
         m.effacees.len(),
         m.blocs,
         mio(m.octets),
+        m.restes,
         if effacer {
             "effacés"
         } else {

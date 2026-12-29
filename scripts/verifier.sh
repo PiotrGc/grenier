@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # La commande unique qui doit être verte avant chaque commit : format, lint, tests.
-# Utilisé par : Piotr et Claude à la main, et la CI.
+# Utilisé par : Piotr à la main, et la CI.
 # Tout tourne dans le conteneur (scripts/conteneur.sh) : pas de Rust sur l'hôte.
 set -euo pipefail
 cd "$(dirname "$0")/.."

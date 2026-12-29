@@ -33,7 +33,7 @@ depot/
 1. **Découper.** Avec des blocs de taille fixe, un octet ajouté au début d'un fichier décale tout. grenier choisit la fin d'un bloc en regardant les octets (empreinte roulante « Gear ») : après une modification, la découpe retombe vite sur les mêmes blocs. Un bloc fait 64 Kio à 1 Mio.
 2. **Ranger une seule fois.** Le nom d'un bloc est l'empreinte de son contenu. Même contenu, même nom : il n'est gardé qu'une fois, même entre deux sauvegardes.
 3. **Écrire la liste en dernier.** Tous les blocs sont d'abord sur le disque (`fsync`). Avant la liste, la sauvegarde n'existe pas ; après, elle est complète. Une coupure ne laisse au pire que des blocs en trop.
-4. **Faire le ménage.** Un bloc sert souvent à plusieurs sauvegardes : on n'efface que ceux qu'aucune sauvegarde gardée n'utilise. Les listes partent d'abord, les blocs ensuite, donc une coupure ne laisse là aussi que des blocs en trop. Une liste illisible ou un bloc manquant, et rien n'est effacé. Un verrou empêche le ménage de croiser une sauvegarde en cours.
+4. **Faire le ménage.** Un bloc sert souvent à plusieurs sauvegardes : on n'efface que ceux qu'aucune sauvegarde gardée n'utilise. Les listes partent d'abord, les blocs ensuite, donc une coupure ne laisse là aussi que des blocs en trop. Avant d'effacer, il relit tout le dépôt : une liste illisible, un bloc absent ou abîmé, et rien n'est effacé. Un verrou empêche le ménage de croiser une sauvegarde en cours.
 
 ## Sécurité
 - **Aucune cryptographie inventée** : XChaCha20-Poly1305, Argon2id et BLAKE2b, par les bibliothèques RustCrypto.
@@ -58,9 +58,11 @@ depot/
 **Et aussi :**
 - un fichier illisible, ou qui change pendant la lecture, arrête tout : pas de sauvegarde, plutôt qu'une sauvegarde incomplète. Il faut donc arrêter une base de données avant de la sauvegarder ;
 - **le ménage est définitif**, et se fie à la date dans le nom des sauvegardes : regarde ce qu'il montre avant d'ajouter `--effacer`, surtout si l'horloge du PC a été déréglée ;
+- **une sauvegarde abîmée bloque le ménage.** Sauvegarder de nouveau le même contenu répare souvent le bloc. Sinon, il faut effacer à la main son fichier dans `sauvegardes/` ;
+- le ménage compte par dossier d'origine, avec son chemin. Des dossiers datés (`backups/2026-12-29_…`) sont donc autant de dossiers différents, et aucun n'est jamais en trop ;
 - le verrou (`flock`) protège les commandes lancées sur le même PC. Un dépôt sur un partage réseau, utilisé par deux machines à la fois, n'est pas prévu ;
 - **la première sauvegarde est lente** : 58 secondes pour 289 Mio (1 940 blocs) sur mon PC, sans doute parce que chaque bloc attend son propre `fsync`. Les suivantes ont pris 3 secondes, presque tout pour Argon2id ;
-- **changer le mot de passe ne change pas les clés du dépôt.** Une ancienne copie de `config` s'ouvre toujours avec l'ancien mot de passe : remplace tes copies. Si un voleur a déjà une copie du dépôt et l'ancien mot de passe, il faut un dépôt neuf ;
+- **changer le mot de passe ne change pas les clés du dépôt.** Une ancienne copie de `config` s'ouvre toujours avec l'ancien mot de passe : remplace tes copies, et celles que gardent un instantané du disque ou une autre sauvegarde. Si un voleur a déjà une copie du dépôt et l'ancien mot de passe, il faut un dépôt neuf ;
 - pas de compression, pas de réseau ;
 - deux archives `.tar.gz` presque pareilles n'ont presque aucun bloc commun, la compression mélange tout. Mieux vaut sauvegarder les fichiers eux-mêmes ;
 - la restauration n'attend pas que tout soit sur le disque (`fsync`) : après une coupure, recommence-la.
@@ -76,6 +78,7 @@ scripts/securite.sh                                   # Gitleaks et Semgrep
 - **Ordre des `fsync`** : tuer un programme ne vide pas la mémoire du noyau, donc l'ordre des gestes est vérifié à part. Aucune vraie coupure de courant n'a été essayée.
 - **Ménage coupé à chaque étape** : les sauvegardes gardées se restaurent à l'identique, et recommencer finit le travail.
 - **Changement de mot de passe coupé à chaque étape** : un des deux mots de passe ouvre toujours le dépôt, jamais aucun.
+- **À la main, avec le vrai programme** : `kill -9` à des instants au hasard, sauvegardes et ménages lancés en même temps, dépôt créé par la V0.3. Après chaque essai, `verifier`, puis une restauration comparée à l'original.
 - **Dépôt abîmé octet par octet** : chaque dégât est signalé.
 - **Listes piégées**, chiffrées avec la bonne clé : elles ne sortent pas du dossier choisi.
 
