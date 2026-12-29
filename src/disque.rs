@@ -13,7 +13,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::erreur::Erreur;
 
@@ -45,6 +45,30 @@ pub fn deposer(tmp: &Path, cible: &Path, octets: &[u8]) -> Result<(), Erreur> {
     noter(Geste::Renomme(cible.into()));
     etape();
     Ok(())
+}
+
+/// `deposer` pour plusieurs fichiers à la fois, un fil chacun (V0.7). Au retour sans erreur, tous sont en place.
+/// Pourquoi : chaque `fsync` attend le disque quelques millisecondes, mais le disque en traite beaucoup ensemble.
+/// Chaque fichier garde sa propre recette, dans le même ordre : une coupure n'a rien de nouveau à casser.
+pub fn deposer_ensemble(tmp: &Path, lot: &[(PathBuf, Vec<u8>)]) -> Result<(), Erreur> {
+    // `scope` : les fils empruntent `lot` sans copie, et ont tous fini avant qu'on en sorte.
+    std::thread::scope(|portee| {
+        let mut fils = Vec::new();
+        for (cible, octets) in lot {
+            let travail = move || (deposer(tmp, cible, octets), gestes_du_fil());
+            let fil = std::thread::Builder::new()
+                .spawn_scoped(portee, travail)
+                .map_err(Erreur::systeme("lancer un fil pour écrire", cible))?;
+            fils.push(fil);
+        }
+        let mut resultat = Ok(());
+        for fil in fils {
+            let (r, gestes) = fil.join().expect("`deposer` ne panique pas");
+            gestes.into_iter().for_each(noter);
+            resultat = resultat.and(r); // la première erreur suffit
+        }
+        resultat
+    })
 }
 
 /// Étapes 1 et 2 : un nouveau fichier, lisible par moi seul, dont le contenu est sur le disque au retour.
@@ -151,9 +175,9 @@ fn etape() {}
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Geste {
-    Synchronise(std::path::PathBuf),
-    Renomme(std::path::PathBuf),
-    Efface(std::path::PathBuf),
+    Synchronise(PathBuf),
+    Renomme(PathBuf),
+    Efface(PathBuf),
 }
 
 #[cfg(test)]
@@ -167,6 +191,14 @@ fn noter(geste: Geste) {
 }
 #[cfg(not(test))]
 fn noter(_: Geste) {}
+
+/// Les gestes retenus par ce fil, pour les rendre à celui qui l'a lancé.
+fn gestes_du_fil() -> Vec<Geste> {
+    #[cfg(test)]
+    return GESTES.take();
+    #[cfg(not(test))]
+    Vec::new()
+}
 
 #[cfg(test)]
 mod tests {

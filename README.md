@@ -2,7 +2,7 @@
 
 Une sauvegarde **chiffrée** et **dédupliquée**, écrite à la main en Rust pour comprendre ce que cachent restic et BorgBackup. Projet d'apprentissage, à côté de [coffre](https://github.com/PiotrGc/coffre), mon coffre de secrets.
 
-**État : V0.6.** Il sauvegarde un dossier, le restaure, vérifie son dépôt, efface les vieilles sauvegardes et change de mot de passe. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
+**État : V0.7.** Il sauvegarde un dossier, le restaure, vérifie son dépôt, efface les vieilles sauvegardes et change de mot de passe. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
 
 ## Utilisation
 Rust ne tourne que dans un conteneur, rien n'est installé sur le PC.
@@ -61,7 +61,7 @@ depot/
 - **une sauvegarde abîmée bloque le ménage.** Sauvegarder de nouveau le même contenu répare souvent le bloc. Sinon, il faut effacer à la main son fichier dans `sauvegardes/` ;
 - le ménage compte par dossier d'origine, avec son chemin. Des dossiers datés (`backups/2026-12-29_…`) sont donc autant de dossiers différents, et aucun n'est jamais en trop ;
 - le verrou (`flock`) protège les commandes lancées sur le même PC. Un dépôt sur un partage réseau, utilisé par deux machines à la fois, n'est pas prévu ;
-- **la première sauvegarde est lente** : 58 secondes pour 289 Mio (1 940 blocs) sur mon PC, sans doute parce que chaque bloc attend son propre `fsync`. Les suivantes ont pris 3 secondes, presque tout pour Argon2id ;
+- vitesse, sur mon PC avec 300 Mo de fausses données (environ 1 900 blocs) : 2 à 3 secondes, plus 2 pour Argon2id. Les blocs sont écrits 32 à la fois ; un par un, il fallait 11 à 49 secondes ;
 - **changer le mot de passe ne change pas les clés du dépôt.** Une ancienne copie de `config` s'ouvre toujours avec l'ancien mot de passe : remplace tes copies, et celles que gardent un instantané du disque ou une autre sauvegarde. Si un voleur a déjà une copie du dépôt et l'ancien mot de passe, il faut un dépôt neuf ;
 - pas de compression, pas de réseau ;
 - deux archives `.tar.gz` presque pareilles n'ont presque aucun bloc commun, la compression mélange tout. Mieux vaut sauvegarder les fichiers eux-mêmes ;

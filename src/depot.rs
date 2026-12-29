@@ -70,6 +70,8 @@ pub struct Depot {
     cles: Cles,
     /// Les blocs déjà écrits ou relus depuis l'ouverture : inutile de les relire encore.
     verifies: HashSet<Empreinte>,
+    /// Les blocs rangés, chiffrés, pas encore écrits (V0.7) : au plus `LOT`.
+    en_attente: Vec<(PathBuf, Vec<u8>)>,
     /// Les sous-dossiers de `blocs/` à synchroniser avant de compter sur leurs blocs.
     a_synchroniser: BTreeSet<u8>,
     /// Le dossier du dépôt, ouvert pour porter le verrou. Le noyau rend un verrou quand le programme meurt,
@@ -146,6 +148,7 @@ impl Depot {
             racine: racine.into(),
             cles,
             verifies: HashSet::new(),
+            en_attente: Vec::new(),
             a_synchroniser: BTreeSet::new(),
             verrou,
         })
@@ -198,6 +201,8 @@ impl Depot {
     }
 
     /// Range un bloc, s'il n'y est pas déjà. Rend son empreinte et ce qui s'est passé.
+    /// L'écriture attend que le lot soit plein, ou `synchroniser` : c'est `deposer_sauvegarde` qui l'appelle,
+    /// donc une sauvegarde ne cite jamais un bloc qui attend encore.
     ///
     /// Un bloc déjà présent est RELU avant d'être cru. Sinon, un bloc abîmé par le disque serait partagé par
     /// toutes les sauvegardes suivantes, alors qu'on tient justement le bon contenu : on le répare.
@@ -218,7 +223,10 @@ impl Depot {
         };
         if suite != Rangement::DejaLa {
             let scelle = self.cles.sceller(&contexte(&id), bloc)?;
-            disque::deposer(&self.racine.join("tmp"), &self.chemin_du_bloc(&id), &scelle)?;
+            self.en_attente.push((self.chemin_du_bloc(&id), scelle));
+            if self.en_attente.len() == LOT {
+                self.ecrire_le_lot()?;
+            }
         }
         // Même pour un bloc déjà là : une sauvegarde coupée a pu l'écrire sans synchroniser le dossier.
         self.a_synchroniser.insert(id.0[0]);
@@ -226,8 +234,24 @@ impl Depot {
         Ok((id, suite))
     }
 
+    /// Écrit tous les blocs en attente. Après une erreur, ils attendent toujours : aucun n'est oublié.
+    fn ecrire_le_lot(&mut self) -> Result<(), Erreur> {
+        disque::deposer_ensemble(&self.racine.join("tmp"), &self.en_attente)?;
+        self.en_attente.clear();
+        Ok(())
+    }
+
+    /// `ranger`, puis l'écriture tout de suite : les tests veulent souvent voir le fichier.
+    #[cfg(test)]
+    pub fn ranger_et_ecrire(&mut self, bloc: &[u8]) -> Result<(Empreinte, Rangement), Erreur> {
+        let r = self.ranger(bloc)?;
+        self.ecrire_le_lot()?;
+        Ok(r)
+    }
+
     /// Attend que tous les blocs rangés soient retrouvables après une coupure.
     fn synchroniser(&mut self) -> Result<(), Erreur> {
+        self.ecrire_le_lot()?; // les derniers blocs, qui ne remplissent pas un lot
         while let Some(prefixe) = self.a_synchroniser.first().copied() {
             let dossier = self.racine.join("blocs").join(format!("{prefixe:02x}"));
             disque::synchroniser_dossier(&dossier)?;
@@ -362,6 +386,10 @@ const LISTE_MAX: usize = 64 * 1024 * 1024;
 
 const ABSENT: &str = "absent";
 
+/// Le nombre de blocs écrits ensemble : 32 `fsync` à la fois vont environ dix fois plus vite qu'un par un sur
+/// mon disque. Borne aussi la mémoire : 32 blocs de 1 Mio au plus.
+const LOT: usize = 32;
+
 /// Le contexte d'un bloc pour le chiffrement : son nom. Un bloc copié à la place d'un autre ne s'ouvre pas.
 /// Le mot `bloc` empêche aussi de faire passer un bloc pour autre chose (une liste de sauvegarde).
 fn contexte(id: &Empreinte) -> Vec<u8> {
@@ -403,15 +431,24 @@ mod tests {
     fn un_bloc_range_deux_fois_ne_prend_qu_une_place() {
         let d = Dossier::nouveau();
         let mut depot = neuf(&d);
-        let (id, suite) = depot.ranger(b"bonjour").unwrap();
+        let (id, suite) = depot.ranger_et_ecrire(b"bonjour").unwrap();
         assert_eq!(suite, Rangement::Nouveau);
-        assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
+        assert_eq!(
+            depot.ranger_et_ecrire(b"bonjour"),
+            Ok((id, Rangement::DejaLa))
+        );
         // Et après réouverture, sans rien en mémoire.
         let mut depot = rouvrir(&d);
         GESTES.take();
-        assert_eq!(depot.ranger(b"bonjour"), Ok((id, Rangement::DejaLa)));
+        assert_eq!(
+            depot.ranger_et_ecrire(b"bonjour"),
+            Ok((id, Rangement::DejaLa))
+        );
         assert_eq!(GESTES.take(), [], "un bloc intact n'est pas réécrit");
-        assert_eq!(depot.ranger(b"autre").unwrap().1, Rangement::Nouveau);
+        assert_eq!(
+            depot.ranger_et_ecrire(b"autre").unwrap().1,
+            Rangement::Nouveau
+        );
         assert_eq!(nombre_de_blocs(&d.chemin("depot")), 2);
         assert_eq!(depot.lire(&id).unwrap(), b"bonjour");
     }
@@ -428,7 +465,10 @@ mod tests {
             })
             .chain([vec![], vec![0; TAILLE_MAX]])
             .collect();
-        let ids: Vec<_> = blocs.iter().map(|b| depot.ranger(b).unwrap().0).collect();
+        let ids: Vec<_> = blocs
+            .iter()
+            .map(|b| depot.ranger_et_ecrire(b).unwrap().0)
+            .collect();
         for (id, bloc) in ids.iter().zip(&blocs) {
             assert_eq!(&depot.lire(id).unwrap(), bloc);
         }
@@ -437,14 +477,14 @@ mod tests {
     #[test]
     fn un_bloc_trop_grand_est_refuse() {
         let d = Dossier::nouveau();
-        assert!(neuf(&d).ranger(&vec![0; TAILLE_MAX + 1]).is_err());
+        assert!(neuf(&d).ranger_et_ecrire(&vec![0; TAILLE_MAX + 1]).is_err());
     }
 
     #[test]
     fn chaque_octet_abime_est_detecte_puis_repare() {
         let d = Dossier::nouveau();
         let bloc = Hasard(11).octets(300);
-        let (id, _) = neuf(&d).ranger(&bloc).unwrap();
+        let (id, _) = neuf(&d).ranger_et_ecrire(&bloc).unwrap();
         let depot = rouvrir(&d);
         let fichier = depot.chemin_du_bloc(&id);
         let sain = fs::read(&fichier).unwrap();
@@ -462,7 +502,7 @@ mod tests {
         abime(&[&sain[..], b"x"].concat(), "allongé");
         // Ranger à nouveau le même bloc le remet en état.
         let mut depot = rouvrir(&d);
-        assert_eq!(depot.ranger(&bloc), Ok((id, Rangement::Repare)));
+        assert_eq!(depot.ranger_et_ecrire(&bloc), Ok((id, Rangement::Repare)));
         assert_eq!(depot.lire(&id).unwrap(), bloc);
     }
 
@@ -470,8 +510,8 @@ mod tests {
     fn un_bloc_a_la_place_d_un_autre_est_refuse() {
         let d = Dossier::nouveau();
         let mut depot = neuf(&d);
-        let (a, _) = depot.ranger(b"premier").unwrap();
-        let (b, _) = depot.ranger(b"second").unwrap();
+        let (a, _) = depot.ranger_et_ecrire(b"premier").unwrap();
+        let (b, _) = depot.ranger_et_ecrire(b"second").unwrap();
         fs::copy(depot.chemin_du_bloc(&a), depot.chemin_du_bloc(&b)).unwrap();
         assert!(matches!(depot.lire(&b), Err(Erreur::Abime { .. })));
     }
@@ -480,7 +520,7 @@ mod tests {
     fn rien_n_est_lisible_sans_le_mot_de_passe() {
         let d = Dossier::nouveau();
         let bloc = b"un texte bien reconnaissable".repeat(100);
-        let (id, _) = neuf(&d).ranger(&bloc).unwrap();
+        let (id, _) = neuf(&d).ranger_et_ecrire(&bloc).unwrap();
         let fichier = fs::read(rouvrir(&d).chemin_du_bloc(&id)).unwrap();
         assert!(!fichier.windows(8).any(|f| bloc.windows(8).any(|b| f == b)));
         // Le nom du bloc n'est pas l'empreinte publique, que n'importe qui saurait calculer.
@@ -508,7 +548,7 @@ mod tests {
         let d = Dossier::nouveau();
         let chemin = d.chemin("depot/config");
         let mut depot = neuf(&d);
-        let (id, _) = depot.ranger(b"bonjour").unwrap();
+        let (id, _) = depot.ranger_et_ecrire(b"bonjour").unwrap();
         let avant = fs::read(&chemin).unwrap();
         GESTES.take();
         depot
@@ -557,7 +597,7 @@ mod tests {
     fn une_coupure_pendant_le_changement_laisse_un_mot_de_passe() {
         for n in 1.. {
             let d = Dossier::nouveau();
-            let (id, _) = neuf(&d).ranger(b"bonjour").unwrap();
+            let (id, _) = neuf(&d).ranger_et_ecrire(b"bonjour").unwrap();
             // nosemgrep: rust.lang.security.current-exe.current-exe
             let sortie = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -605,13 +645,61 @@ mod tests {
     fn synchroniser_couvre_aussi_les_blocs_deja_la() {
         // Un bloc trouvé en place vient peut-être d'une sauvegarde coupée avant le `fsync` du dossier.
         let d = Dossier::nouveau();
-        let (id, _) = neuf(&d).ranger(b"bloc").unwrap();
+        let (id, _) = neuf(&d).ranger_et_ecrire(b"bloc").unwrap();
         let mut depot = rouvrir(&d);
-        depot.ranger(b"bloc").unwrap();
+        depot.ranger_et_ecrire(b"bloc").unwrap();
         GESTES.take();
         depot.synchroniser().unwrap();
         let dossier = depot.chemin_du_bloc(&id).parent().unwrap().to_path_buf();
         assert_eq!(GESTES.take(), [Geste::Synchronise(dossier)]);
+    }
+
+    #[test]
+    fn un_lot_est_ecrit_en_entier_et_dans_l_ordre() {
+        let d = Dossier::nouveau();
+        let mut depot = neuf(&d);
+        GESTES.take();
+        // Un lot plein part tout seul ; les 3 blocs suivants attendent `synchroniser`.
+        for i in 0..LOT {
+            assert_eq!(depot.fichiers_de_blocs().unwrap(), [] as [PathBuf; 0]);
+            depot.ranger(&i.to_le_bytes()).unwrap();
+        }
+        assert_eq!(depot.fichiers_de_blocs().unwrap().len(), LOT);
+        for i in LOT..LOT + 3 {
+            depot.ranger(&i.to_le_bytes()).unwrap();
+        }
+        assert_eq!(depot.fichiers_de_blocs().unwrap().len(), LOT);
+        depot.synchroniser().unwrap();
+        let blocs = depot.fichiers_de_blocs().unwrap();
+        assert_eq!(blocs.len(), LOT + 3);
+        // Chaque bloc a eu son `fsync`, puis son nom, puis celui de son dossier.
+        let gestes = GESTES.take();
+        let tmp = d.chemin("depot/tmp");
+        let ecrits = |g: &&Geste| matches!(g, Geste::Synchronise(p) if p.starts_with(&tmp));
+        assert_eq!(gestes.iter().filter(ecrits).count(), LOT + 3);
+        for bloc in blocs {
+            let ou = |g: Geste| gestes.iter().rposition(|x| *x == g).unwrap();
+            let dossier = Geste::Synchronise(bloc.parent().unwrap().into());
+            assert!(ou(Geste::Renomme(bloc.clone())) < ou(dossier));
+        }
+    }
+
+    /// Un disque qui refuse une écriture : l'erreur arrive jusqu'à l'appelant, et rien n'est oublié.
+    #[test]
+    fn un_echec_dans_le_lot_n_est_pas_perdu() {
+        let d = Dossier::nouveau();
+        let mut depot = neuf(&d);
+        let ids: Vec<_> = (0..5u8).map(|i| depot.ranger(&[i]).unwrap().0).collect();
+        // Un dossier plein à la place du troisième bloc : `rename` échouera pour lui seul.
+        let obstacle = depot.chemin_du_bloc(&ids[2]);
+        fs::create_dir_all(obstacle.join("plein")).unwrap();
+        assert!(depot.deposer_sauvegarde("s", b"liste").is_err());
+        assert_eq!(depot.sauvegardes().unwrap(), [] as [String; 0]);
+        fs::rename(&obstacle, d.chemin("cote")).unwrap();
+        depot.deposer_sauvegarde("s", b"liste").unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(rouvrir(&d).lire(id).unwrap(), [i as u8]);
+        }
     }
 
     /// Le travail du processus qu'on tue. `#[ignore]` : il ne tourne que lancé par le test suivant.
@@ -623,7 +711,7 @@ mod tests {
             MDP,
         )
         .unwrap();
-        depot.ranger(b"nouveau bloc").unwrap();
+        depot.ranger_et_ecrire(b"nouveau bloc").unwrap();
         depot.synchroniser().unwrap();
     }
 
@@ -632,7 +720,7 @@ mod tests {
         for n in 1.. {
             let d = Dossier::nouveau();
             let mut depot = neuf(&d);
-            let (ancien, _) = depot.ranger(b"ancien bloc").unwrap();
+            let (ancien, _) = depot.ranger_et_ecrire(b"ancien bloc").unwrap();
             // On relance ce même programme de test, réduit à `enfant_qui_range`, et il meurt au n-ième instant.
             // Aucun enjeu de sécurité : le test ne fait que se relancer lui-même.
             // nosemgrep: rust.lang.security.current-exe.current-exe
@@ -645,7 +733,7 @@ mod tests {
             // Après la « coupure » : l'ancien bloc est intact, le nouveau est entier ou absent, jamais abîmé.
             let mut depot = rouvrir(&d);
             assert_eq!(depot.lire(&ancien).unwrap(), b"ancien bloc");
-            let (id, suite) = depot.ranger(b"nouveau bloc").unwrap();
+            let (id, suite) = depot.ranger_et_ecrire(b"nouveau bloc").unwrap();
             assert_ne!(suite, Rangement::Repare, "arrêt {n}");
             assert_eq!(depot.lire(&id).unwrap(), b"nouveau bloc");
             if sortie.status.success() {

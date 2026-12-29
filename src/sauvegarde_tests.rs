@@ -260,7 +260,7 @@ fn les_droits_des_dossiers_sont_remis_en_dernier() {
 fn une_liste_piegee_ne_sort_jamais_du_dossier_choisi() {
     let d = Dossier::nouveau();
     let mut depot = neuf(&d);
-    let bloc = depot.ranger(b"piege").unwrap().0;
+    let bloc = depot.ranger_et_ecrire(b"piege").unwrap().0;
     let fichier = || Genre::Fichier {
         taille: 5,
         blocs: vec![bloc],
@@ -301,7 +301,7 @@ fn une_liste_piegee_ne_sort_jamais_du_dossier_choisi() {
 fn une_taille_qui_ment_est_signalee() {
     let d = Dossier::nouveau();
     let mut depot = neuf(&d);
-    let blocs = vec![depot.ranger(b"12345").unwrap().0];
+    let blocs = vec![depot.ranger_et_ecrire(b"12345").unwrap().0];
     let fausse = liste(vec![entree("f", Genre::Fichier { taille: 6, blocs })]);
     depot
         .deposer_sauvegarde("fausse", &fausse.encoder())
@@ -355,7 +355,7 @@ fn chaque_octet_abime_du_depot_est_signale() {
         assert_eq!(problemes(), 0);
     }
     // Un seul bloc perdu : les autres fichiers reviennent, et celui qui manque est nommé.
-    let (b, _) = rouvrir(&d).ranger(b"second fichier").unwrap();
+    let (b, _) = rouvrir(&d).ranger_et_ecrire(b"second fichier").unwrap();
     fs::write(depot.chemin_du_bloc(&b), "n'importe quoi").unwrap();
     let rates = restaurer(&depot, &nom, &d.chemin("retour")).unwrap();
     assert_eq!(rates.len(), 1);
@@ -543,10 +543,10 @@ fn le_menage_refuse_au_moindre_doute() {
     refuse(1, "liste abîmée");
     fs::write(&liste, &saine).unwrap();
     // Un bloc de la sauvegarde gardée a disparu.
-    let (b, _) = rouvrir(&d).ranger(b"b tout neuf").unwrap();
+    let (b, _) = rouvrir(&d).ranger_et_ecrire(b"b tout neuf").unwrap();
     fs::remove_file(rouvrir(&d).chemin_du_bloc(&b)).unwrap();
     refuse(1, "bloc absent");
-    rouvrir(&d).ranger(b"b tout neuf").unwrap();
+    rouvrir(&d).ranger_et_ecrire(b"b tout neuf").unwrap();
     // Présent mais abîmé, dans la sauvegarde gardée : l'ancienne est peut-être la seule bonne.
     let bloc = rouvrir(&d).chemin_du_bloc(&b);
     let sain = fs::read(&bloc).unwrap();
@@ -605,7 +605,9 @@ fn le_menage_veut_le_depot_pour_lui_seul() {
     let d = Dossier::nouveau();
     deux_sauvegardes(&d);
     let mut en_cours = rouvrir(&d);
-    let (id, _) = en_cours.ranger(b"pas encore dans une liste").unwrap();
+    let (id, _) = en_cours
+        .ranger_et_ecrire(b"pas encore dans une liste")
+        .unwrap();
     assert!(matches!(
         menage(rouvrir(&d), 1, true),
         Err(Erreur::Refus(_))

@@ -94,6 +94,10 @@ MUTATIONS = [
     ("src/sauvegarde.rs", "for e in liste.entrees.iter().rev() {", "for e in liste.entrees.iter() {", "les_droits_des_dossiers_sont_remis_en_dernier"),
     ("src/sauvegarde.rs", ".set_permissions(Permissions::from_mode(e.droits))", ".set_permissions(Permissions::from_mode(0o600))", "des_dossiers_au_hasard_reviennent_a_l_identique"),
     ("src/sauvegarde.rs", "v.problemes.push(e.to_string());", "", "une_sauvegarde_renommee_est_refusee"),
+    # l'écriture par lots (V0.7)
+    ("src/depot.rs", "self.ecrire_le_lot()?; //", "//", "un_lot_est_ecrit_en_entier_et_dans_l_ordre"),
+    ("src/depot.rs", "if self.en_attente.len() == LOT {", "if self.en_attente.len() > LOT {", "un_lot_est_ecrit_en_entier_et_dans_l_ordre"),
+    ("src/disque.rs", "resultat = resultat.and(r);", "let _ = r;", "un_echec_dans_le_lot_n_est_pas_perdu"),
     # le ménage (V0.4)
     ("src/sauvegarde.rs", "if garder == 0 {", "if false {", "le_menage_refuse_au_moindre_doute"),
     ("src/sauvegarde.rs", "depot.verrouiller_seul()?;", "let _ = Depot::verrouiller_seul;", "le_menage_veut_le_depot_pour_lui_seul"),
