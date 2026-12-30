@@ -95,6 +95,11 @@ fn arbre_au_hasard(racine: &Path, h: &mut Hasard) {
     }
 }
 
+/// La plupart des tests sauvegardent sans nom.
+fn sauvegarder(depot: &mut Depot, source: &Path) -> Result<Bilan, Erreur> {
+    super::sauvegarder(depot, source, None)
+}
+
 /// Une petite arborescence connue, pour les tests qui ont besoin de compter.
 fn petit_arbre(racine: &Path) {
     fs::create_dir_all(racine.join("sous/dossier")).unwrap();
@@ -524,6 +529,47 @@ fn le_menage_garde_les_dernieres_de_chaque_dossier() {
     assert!(photo(&d.chemin("r1")) == photo(&autre));
     assert_eq!(restaurer(&depot, &noms[3], &d.chemin("r2")), Ok(vec![]));
     assert!(photo(&d.chemin("r2")) == photo(&source));
+}
+
+/// Le cas du homelab : un dossier neuf par date, tous sauvegardés sous le même nom.
+#[test]
+fn le_menage_compte_ensemble_les_sauvegardes_du_meme_nom() {
+    let d = Dossier::nouveau();
+    neuf(&d);
+    let jour = |i: usize| d.chemin(&format!("jour{i}"));
+    for i in 0..4 {
+        fs::create_dir(jour(i)).unwrap();
+        fs::write(jour(i).join("f"), format!("version {i}")).unwrap();
+        fs::write(jour(i).join("commun"), "le même tous les jours").unwrap();
+    }
+    let faire = |i, nom| {
+        let r = super::sauvegarder(&mut rouvrir(&d), &jour(i), nom);
+        r.unwrap().nom
+    };
+    // Avant les noms : ces deux-là sont chacune la seule de leur dossier.
+    let anciennes = [faire(0, None), faire(1, None)];
+    // `photos` a les mêmes blocs que `homelab` ce jour-là.
+    let photos = faire(2, Some("photos"));
+    let h: Vec<_> = (0..4).map(|i| faire(i, Some("homelab"))).collect();
+    let avant = photo(&d.chemin("depot"));
+    let prevu = menage(rouvrir(&d), 1, false).unwrap();
+    assert!(photo(&d.chemin("depot")) == avant);
+    assert_eq!(prevu.effacees, [&h[2], &h[1], &h[0]].map(String::clone));
+    let gardees = [&h[3], &photos, &anciennes[1], &anciennes[0]].map(String::clone);
+    assert_eq!(prevu.gardees, gardees);
+    // Tous leurs blocs servent encore ailleurs.
+    assert_eq!(prevu.blocs, 0);
+    assert_eq!(prevu.origines[&h[0]], format!("homelab : {:?}", jour(0)));
+    assert_eq!(prevu.origines[&anciennes[0]], format!("{:?}", jour(0)));
+
+    assert_eq!(menage(rouvrir(&d), 1, true).unwrap(), prevu);
+    let depot = rouvrir(&d);
+    assert_eq!(verifier(&depot).unwrap().problemes, [] as [String; 0]);
+    for (nom, i) in gardees.iter().zip([3, 2, 1, 0]) {
+        let retour = d.chemin(&format!("retour{i}"));
+        assert_eq!(restaurer(&depot, nom, &retour), Ok(vec![]));
+        assert!(photo(&retour) == photo(&jour(i)));
+    }
 }
 
 #[test]

@@ -68,6 +68,25 @@ fn le_mot_de_passe_n_est_jamais_accepte_en_argument() {
     }
 }
 
+/// Un nom mal écrit est refusé avant même de demander le mot de passe.
+#[test]
+fn un_mauvais_nom_de_sauvegarde_est_refuse() {
+    let d = Dossier::nouveau("nom");
+    for (suite, code) in [
+        (&["--nom", ""][..], 2),
+        (&["--nom", "deux mots"], 2),
+        (&["--nom", "--effacer"], 2),
+        (&["--nom"], 1),
+        (&["-nom", "homelab"], 1),
+        (&["--nom", "homelab", "x"], 1),
+    ] {
+        let r = grenier(&d.0, &[&["sauvegarder", "depot", "."], suite].concat(), "");
+        assert_eq!(r.status.code(), Some(code), "{suite:?}");
+        let texte = String::from_utf8_lossy(&r.stderr);
+        assert_eq!(texte.contains("nom de sauvegarde"), code == 2, "{texte}");
+    }
+}
+
 /// Le tour complet, avec le vrai programme et ses vrais réglages : créer, sauvegarder, lister, vérifier,
 /// abîmer, restaurer, changer le mot de passe. Neuf calculs d'Argon2id, donc une vingtaine de secondes.
 #[test]
@@ -88,9 +107,13 @@ fn le_tour_complet_avec_les_vrais_reglages() {
         texte
     };
     lancer(&["creer", "depot"], 0);
-    let texte = lancer(&["sauvegarder", "depot", "source"], 0);
+    let texte = lancer(&["sauvegarder", "depot", "source", "--nom", "essai"], 0);
     assert!(texte.contains("2 fichiers"), "{texte}");
-    assert!(lancer(&["lister", "depot"], 0).contains("2 fichiers"));
+    let texte = lancer(&["lister", "depot"], 0);
+    assert!(
+        texte.contains("2 fichiers") && texte.contains("essai : "),
+        "{texte}"
+    );
     assert!(lancer(&["verifier", "depot"], 0).contains("0 problème"));
     lancer(&["restaurer", "depot", "derniere", "retour"], 0);
     assert_eq!(std::fs::read(d.0.join("retour/a")).unwrap(), b"bonjour");

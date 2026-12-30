@@ -2,7 +2,7 @@
 
 Une sauvegarde **chiffrée** et **dédupliquée**, écrite à la main en Rust pour comprendre ce que cachent restic et BorgBackup. Projet d'apprentissage, à côté de [coffre](https://github.com/PiotrGc/coffre), mon coffre de secrets.
 
-**État : V0.7.** Il sauvegarde un dossier, le restaure, vérifie son dépôt, efface les vieilles sauvegardes et change de mot de passe. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
+**État : V0.8.** Il sauvegarde un dossier, le restaure, vérifie son dépôt, efface les vieilles sauvegardes et change de mot de passe. C'est un outil jeune : **ne lui confie pas la seule copie de quelque chose**. Pour de vraies sauvegardes, prends [restic](https://restic.net) ou [BorgBackup](https://www.borgbackup.org).
 
 ## Utilisation
 Rust ne tourne que dans un conteneur, rien n'est installé sur le PC.
@@ -11,11 +11,12 @@ scripts/conteneur.sh cargo build --release --locked   # donne target/release/gre
 
 grenier creer depot                        # un dépôt vide ; le mot de passe est demandé deux fois
 grenier sauvegarder depot mes-documents    # ajoute une sauvegarde
+grenier sauvegarder depot sauvegardes/2026-12-30 --nom serveur   # un nom pour grouper des dossiers datés
 grenier lister depot
 grenier verifier depot                     # relit tout et dit ce qui est abîmé
 grenier restaurer depot derniere retour    # refait le dossier dans « retour », qui ne doit pas exister
 grenier menage depot 7                     # montre les sauvegardes en trop, sans rien effacer
-grenier menage depot 7 --effacer           # garde les 7 dernières de chaque dossier, efface le reste
+grenier menage depot 7 --effacer           # garde les 7 dernières de chaque nom ou dossier, efface le reste
 grenier mot-de-passe depot                 # change le mot de passe, sans réécrire les blocs
 ```
 Code de sortie : 0 tout va bien, 1 commande mal écrite, 2 un problème. Le mot de passe est demandé au terminal. Un script peut l'envoyer sur l'entrée standard (`--mot-de-passe-stdin`), jamais en argument : les arguments sont visibles par tous les comptes du PC.
@@ -59,7 +60,9 @@ depot/
 - un fichier illisible, ou qui change pendant la lecture, arrête tout : pas de sauvegarde, plutôt qu'une sauvegarde incomplète. Il faut donc arrêter une base de données avant de la sauvegarder ;
 - **le ménage est définitif**, et se fie à la date dans le nom des sauvegardes : regarde ce qu'il montre avant d'ajouter `--effacer`, surtout si l'horloge du PC a été déréglée ;
 - **une sauvegarde abîmée bloque le ménage.** Sauvegarder de nouveau le même contenu répare souvent le bloc. Sinon, il faut effacer à la main son fichier dans `sauvegardes/` ;
-- le ménage compte par dossier d'origine, avec son chemin. Des dossiers datés (`backups/2026-12-29_…`) sont donc autant de dossiers différents, et aucun n'est jamais en trop ;
+- **le ménage compte par nom** (`--nom`) et, pour les sauvegardes sans nom, par dossier d'origine. Des dossiers datés sauvegardés sans nom sont donc autant de dossiers différents, et aucun n'est jamais en trop. On ne peut pas nommer une sauvegarde après coup ;
+- **ne donne pas le même nom à deux choses différentes** : le ménage effacerait la plus ancienne. Il montre le nom et le dossier de chaque sauvegarde avant d'effacer ;
+- une sauvegarde nommée n'est pas lisible par une version d'avant la V0.8, qui la dit abîmée, et dont le ménage refuse alors de travailler. Les sauvegardes sans nom ne changent pas ;
 - le verrou (`flock`) protège les commandes lancées sur le même PC. Un dépôt sur un partage réseau, utilisé par deux machines à la fois, n'est pas prévu ;
 - vitesse, sur mon PC avec 300 Mo de fausses données (environ 1 900 blocs) : 2 à 3 secondes, plus 2 pour Argon2id. Les blocs sont écrits 32 à la fois ; un par un, il fallait 11 à 49 secondes ;
 - **changer le mot de passe ne change pas les clés du dépôt.** Une ancienne copie de `config` s'ouvre toujours avec l'ancien mot de passe : remplace tes copies, et celles que gardent un instantané du disque ou une autre sauvegarde. Si un voleur a déjà une copie du dépôt et l'ancien mot de passe, il faut un dépôt neuf ;

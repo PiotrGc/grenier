@@ -36,7 +36,8 @@ pub struct Bilan {
 /// Sauvegarde le dossier `source` dans le dépôt.
 /// S'arrête à la première erreur (fichier illisible, ou modifié pendant la lecture) SANS créer de sauvegarde :
 /// une sauvegarde qui existe est toujours complète. Les blocs déjà rangés serviront à la prochaine.
-pub fn sauvegarder(depot: &mut Depot, source: &Path) -> Result<Bilan, Erreur> {
+/// `nom` : le groupe où le ménage la comptera (V0.8). Sans nom, il la compte avec celles du même dossier.
+pub fn sauvegarder(depot: &mut Depot, source: &Path, nom: Option<&str>) -> Result<Bilan, Erreur> {
     // `canonicalize` : le vrai chemin, sans lien ni `..`, pour pouvoir comparer avec celui du dépôt.
     let reel = |p: &Path| fs::canonicalize(p).map_err(Erreur::systeme("trouver", p));
     let source = reel(source)?;
@@ -91,6 +92,7 @@ pub fn sauvegarder(depot: &mut Depot, source: &Path) -> Result<Bilan, Erreur> {
     let liste = Manifeste {
         date,
         source,
+        nom: nom.map(String::from),
         entrees,
     }
     .encoder();
@@ -328,6 +330,8 @@ pub struct Menage {
     pub gardees: Vec<String>,
     /// Les sauvegardes en trop, de la plus récente à la plus ancienne.
     pub effacees: Vec<String>,
+    /// Pour chacune des deux listes : d'où elle vient (`Manifeste::origine`), à montrer avant d'effacer.
+    pub origines: HashMap<String, String>,
     /// Les blocs que plus aucune sauvegarde gardée n'utilise, restes de coupures compris.
     pub blocs: usize,
     /// Les écritures coupées restées dans `tmp/`.
@@ -336,8 +340,17 @@ pub struct Menage {
     pub octets: u64,
 }
 
-/// Garde les `garder` dernières sauvegardes de CHAQUE dossier d'origine, et efface les autres avec leurs blocs.
-/// Compter par dossier : sinon, un dossier sauvegardé tous les jours ferait effacer la seule copie d'un autre.
+/// Ce que le ménage compte ensemble. Un nom et un dossier ne se mélangent jamais : une sauvegarde sans nom
+/// n'est pas effacée parce que de plus récentes, avec un nom, existent.
+#[derive(PartialEq, Eq, Hash)]
+enum Groupe {
+    Nom(String),
+    Dossier(PathBuf),
+}
+
+/// Garde les `garder` dernières sauvegardes de CHAQUE groupe, et efface les autres avec leurs blocs. Un groupe :
+/// les sauvegardes du même nom ou, sans nom, celles du même dossier d'origine.
+/// Compter par groupe : sinon, un dossier sauvegardé tous les jours ferait effacer la seule copie d'un autre.
 /// `effacer` à `false` : dit ce qui partirait, sans toucher à rien.
 ///
 /// La seule fonction qui détruit des données. Tout est donc lu et contrôlé avant le premier effacement :
@@ -365,12 +378,17 @@ pub fn menage(depot: Depot, garder: usize, effacer: bool) -> Result<Menage, Erre
         )));
     }
     let mut m = Menage::default();
-    let mut gardees_par_dossier: HashMap<PathBuf, usize> = HashMap::new();
+    let mut gardees_par_groupe: HashMap<Groupe, usize> = HashMap::new();
     let mut utiles: HashSet<Empreinte> = HashSet::new();
-    // De la plus récente à la plus ancienne : les premières vues de chaque dossier sont celles qu'on garde.
+    // De la plus récente à la plus ancienne : les premières vues de chaque groupe sont celles qu'on garde.
     for nom in depot.sauvegardes()?.into_iter().rev() {
         let liste = lire_liste(&depot, &nom)?;
-        let deja = gardees_par_dossier.entry(liste.source).or_default();
+        m.origines.insert(nom.clone(), liste.origine());
+        let groupe = match liste.nom {
+            Some(nom) => Groupe::Nom(nom),
+            None => Groupe::Dossier(liste.source),
+        };
+        let deja = gardees_par_groupe.entry(groupe).or_default();
         if *deja == garder {
             m.effacees.push(nom);
             continue;

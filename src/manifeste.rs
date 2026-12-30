@@ -5,12 +5,15 @@
 //! ne peut pas en fabriquer. On la vérifie quand même : une seule barrière peut tomber, deux rarement.
 //!
 //! Format (entiers en petit-boutiste, textes précédés de leur longueur sur 4 octets) :
-//!   version (1 octet) | date (secondes, i64) | dossier sauvegardé (texte)
+//!   version (1 octet) | date (secondes, i64) | dossier sauvegardé (texte) | nom (texte, version 2 seulement)
 //!   puis, jusqu'à la fin, une entrée par fichier, dossier ou lien :
 //!   chemin (texte) | droits (u32) | date (i64 secondes, u32 nanosecondes) | genre (1 octet), puis
 //!     0 dossier : rien
 //!     1 fichier : taille (u64) | nombre de blocs (u32) | leurs empreintes (32 octets chacune)
 //!     2 lien    : sa cible (texte)
+//!
+//! Version 2 (V0.8) : une sauvegarde faite avec `--nom`. Sans nom, on écrit toujours la version 1, comme avant.
+//! Un grenier plus ancien refuse la version 2, et son ménage n'efface alors rien : c'est voulu.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -20,6 +23,14 @@ use std::path::{Path, PathBuf};
 use crate::depot::Empreinte;
 
 const VERSION: u8 = 1;
+const VERSION_NOMMEE: u8 = 2;
+
+/// Un nom de sauvegarde acceptable : 1 à 64 lettres sans accent, chiffres, `.`, `_` ou `-`. Il est affiché au
+/// terminal, donc aucun caractère de contrôle. Pas de `-` au début : ce serait une option mal placée.
+pub fn nom_correct(nom: &str) -> bool {
+    let permis = |o: u8| o.is_ascii_alphanumeric() || b"._-".contains(&o);
+    (1..=64).contains(&nom.len()) && !nom.starts_with('-') && nom.bytes().all(permis)
+}
 
 /// Ce qu'est une entrée.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,16 +60,32 @@ pub struct Manifeste {
     pub date: i64,
     /// Le dossier d'origine. Pour information : la restauration ne s'en sert jamais comme destination.
     pub source: PathBuf,
+    /// Le nom donné avec `--nom`. Le ménage compte ensemble les sauvegardes du même nom.
+    pub nom: Option<String>,
     /// Un dossier vient toujours AVANT ce qu'il contient.
     pub entrees: Vec<Entree>,
 }
 
 impl Manifeste {
+    /// D'où vient cette sauvegarde, pour l'afficher : son nom si elle en a un, et son dossier.
+    pub fn origine(&self) -> String {
+        match &self.nom {
+            Some(nom) => format!("{nom} : {:?}", self.source),
+            None => format!("{:?}", self.source),
+        }
+    }
+
     /// Traduit la liste en octets.
     pub fn encoder(&self) -> Vec<u8> {
-        let mut o = vec![VERSION];
+        let mut o = vec![match self.nom {
+            Some(_) => VERSION_NOMMEE,
+            None => VERSION,
+        }];
         o.extend(self.date.to_le_bytes());
         ecrire_texte(&mut o, self.source.as_os_str());
+        if let Some(nom) = &self.nom {
+            ecrire_texte(&mut o, OsStr::new(nom));
+        }
         for e in &self.entrees {
             ecrire_texte(&mut o, e.chemin.as_os_str());
             o.extend(e.droits.to_le_bytes());
@@ -84,11 +111,19 @@ impl Manifeste {
     /// Relit une liste, et vérifie chaque chemin. L'erreur dit ce qui ne va pas.
     pub fn decoder(octets: &[u8]) -> Result<Manifeste, &'static str> {
         let mut l = Lecteur(octets);
-        if l.octet()? != VERSION {
+        let version = l.octet()?;
+        if version != VERSION && version != VERSION_NOMMEE {
             return Err("version de la liste inconnue");
         }
         let date = i64::from_le_bytes(l.tableau()?);
         let source = l.texte()?;
+        let nom = if version == VERSION_NOMMEE {
+            let nom = l.texte()?;
+            let nom = nom.to_str().filter(|n| nom_correct(n));
+            Some(nom.ok_or("nom de sauvegarde invalide")?.to_string())
+        } else {
+            None
+        };
         let mut entrees = Vec::new();
         while !l.0.is_empty() {
             entrees.push(Entree {
@@ -117,6 +152,7 @@ impl Manifeste {
         Ok(Manifeste {
             date,
             source,
+            nom,
             entrees,
         })
     }
@@ -217,6 +253,7 @@ pub mod tests {
         Manifeste {
             date: 1_798_380_000,
             source: "/quelque/part".into(),
+            nom: None,
             entrees: [vec![entree("", Genre::Dossier)], suite].concat(),
         }
     }
@@ -243,9 +280,56 @@ pub mod tests {
         ])
     }
 
+    fn exemple_nomme(nom: &str) -> Manifeste {
+        Manifeste {
+            nom: Some(nom.into()),
+            ..exemple()
+        }
+    }
+
     #[test]
     fn liste_aller_retour() {
-        assert_eq!(Manifeste::decoder(&exemple().encoder()), Ok(exemple()));
+        for m in [exemple(), exemple_nomme("homelab")] {
+            assert_eq!(Manifeste::decoder(&m.encoder()), Ok(m));
+        }
+    }
+
+    /// Le format, octet par octet. Si ce test casse, les dépôts déjà écrits ne s'ouvrent plus : on crée une
+    /// nouvelle version, on ne change pas ce test.
+    #[test]
+    fn les_deux_versions_de_la_liste_sont_figees() {
+        let mut m = liste(vec![]);
+        m.source = "/a".into();
+        let date = b"\xe0\x19\x31\x6b\0\0\0\0";
+        let dossier = b"\0\0\0\0\xed\x01\0\0\xfb\xff\xff\xff\xff\xff\xff\xff\xff\xc9\x9a\x3b\0";
+        let v1 = [&b"\x01"[..], date, b"\x02\0\0\0/a", dossier].concat();
+        assert_eq!(m.encoder(), v1);
+        m.nom = Some("nas".into());
+        let nom = b"\x03\0\0\0nas";
+        let v2 = [&b"\x02"[..], date, b"\x02\0\0\0/a", nom, dossier].concat();
+        assert_eq!(m.encoder(), v2);
+    }
+
+    #[test]
+    fn les_mauvais_noms_sont_refuses() {
+        let (juste, long) = ("a".repeat(64), "a".repeat(65));
+        for nom in ["homelab", "Nas_2.photos-ete", "0", &juste] {
+            assert!(Manifeste::decoder(&exemple_nomme(nom).encoder()).is_ok());
+        }
+        for nom in [
+            "",
+            " ",
+            "a b",
+            "été",
+            "a/b",
+            "\x1b[2J",
+            "a\n",
+            "--effacer",
+            &long,
+        ] {
+            let r = Manifeste::decoder(&exemple_nomme(nom).encoder());
+            assert_eq!(r, Err("nom de sauvegarde invalide"), "{nom:?}");
+        }
     }
 
     #[test]
@@ -324,11 +408,11 @@ pub mod tests {
     /// exactement comme elle était : le format n'a qu'une seule écriture possible.
     #[test]
     fn une_liste_abimee_ne_fait_jamais_paniquer() {
-        let sain = exemple().encoder();
+        let sains = [exemple().encoder(), exemple_nomme("homelab").encoder()];
         let mut h = Hasard(20);
         let mut acceptees = 0;
         for i in 0..200_000 {
-            let mut o = sain.clone();
+            let mut o = sains[i % 2].clone();
             for _ in 0..=h.sous(3) {
                 let ici = h.sous(o.len());
                 match h.sous(4) {
@@ -338,7 +422,7 @@ pub mod tests {
                     _ => o.insert(ici, h.nombre() as u8),
                 }
             }
-            if i % 10 == 0 {
+            if i % 11 == 0 {
                 let n = h.sous(200);
                 o = h.octets(n);
             }
