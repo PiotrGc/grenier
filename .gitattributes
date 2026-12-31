@@ -1,0 +1,2 @@
+# Des octets chiffrés : git ne doit jamais y convertir une fin de ligne.
+tests/temoin/** binary

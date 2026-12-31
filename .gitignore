@@ -3,5 +3,6 @@
 __pycache__/
 
 # Un vrai dépôt de sauvegarde ne va JAMAIS ici, même chiffré : il permettrait une attaque hors ligne sur le
-# mot de passe. Les tests créent les leurs dans des dossiers temporaires.
+# mot de passe. Les tests créent les leurs dans des dossiers temporaires. Seule exception : `tests/temoin`, de faux
+# fichiers avec un mot de passe public.
 /depot*/

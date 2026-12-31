@@ -114,6 +114,9 @@ MUTATIONS = [
     ("src/depot.rs", 'disque::synchroniser_dossier(&self.racine.join("sauvegardes"))', "Ok(())", "les_listes_partent_avant_les_blocs"),
     ("src/depot.rs", "self.verrou.try_lock()", "self.verrou.try_lock_shared()", "le_menage_veut_le_depot_pour_lui_seul"),
     ("src/depot.rs", "verrou.try_lock_shared().map_err(|e| occupe(racine, e))?;", "", "le_menage_veut_le_depot_pour_lui_seul"),
+    # le format figé, relu dans le dépôt témoin (V1.0)
+    ("src/crypto.rs", "Table::depuis_cle(self.cle(2))", "Table::depuis_cle(self.cle(1))", "sauvegarder_dans_le_temoin_ne_coute_aucun_bloc"),
+    ("src/depot.rs", '[b"bloc", &id.0[..]].concat()', '[b"blob", &id.0[..]].concat()', "le_depot_temoin_se_relit"),
     # les sauvegardes nommées (V0.8)
     ("src/sauvegarde.rs", "Some(nom) => Groupe::Nom(nom),", "Some(_) => Groupe::Dossier(liste.source),", "le_menage_compte_ensemble_les_sauvegardes_du_meme_nom"),
     ("src/sauvegarde.rs", "Some(nom) => Groupe::Nom(nom),", "Some(_) => Groupe::Nom(String::new()),", "le_menage_compte_ensemble_les_sauvegardes_du_meme_nom"),
